@@ -958,7 +958,15 @@ def _run_ads(session_box, pw, args, pool) -> Tuple[List[Any], Dict[str, Any]]:
         if index > 1 and args.delay:
             time.sleep(args.delay)
         if index > 1 and pool and pool.rotates_per_page():
-            _rotate_if_per_page(session_box, pw, args, pool, f"before {region}")
+            try:
+                _rotate_if_per_page(session_box, pw, args, pool,
+                                    f"before {region}")
+            except _TransportError as exc:
+                # The new exit could not mint a token. The region's own
+                # request still runs: a 421 mints again, and a session that
+                # is gone fails that page as a transport failure.
+                logger.warning("%s: no token on the new exit (%s)", region,
+                               exc)
 
         url = search_url(region, start_time, end_time, args.ad_type)
         cursor = ""
@@ -976,9 +984,20 @@ def _run_ads(session_box, pw, args, pool) -> Tuple[List[Any], Dict[str, Any]]:
             if page > 1 and args.delay:
                 time.sleep(args.delay)
             body = search_body(args.query, cursor)
-            status, payload, state, was_blocked = _fetch_with_policy(
-                session_box, pw, args, pool, url, body,
-                f"{region} page {page}")
+            try:
+                status, payload, state, was_blocked = _fetch_with_policy(
+                    session_box, pw, args, pool, url, body,
+                    f"{region} page {page}")
+            except _TransportError as exc:
+                # A rotation or transport switch inside the policy starts a
+                # new session and mints its token again; a failed mint
+                # there is this page's transport failure. It used to escape
+                # as a crash (exit 1) and take the rows gathered so far
+                # with it.
+                logger.error("%s page %d: %s", region, page, exc)
+                failed.append(index)
+                stopped_early[region] = parser.STATE_ERROR
+                break
             blocked = blocked or was_blocked
             _dump(args, f"ads_{region}_p{page}", payload)
 
@@ -1180,8 +1199,19 @@ def scrape(args) -> int:
         session_box = {"session": _open_session(pw, args, pool),
                        "prime_url": prime_url}
         try:
-            _prime_session(session_box["session"], args, prime_url)
-            rows, meta = _RUNNERS[args.mode](session_box, pw, args, pool)
+            try:
+                _prime_session(session_box["session"], args, prime_url)
+            except _TransportError as exc:
+                # No token means no page of the library can be asked for:
+                # the content was not obtained (exit 5). It used to end the
+                # run as an uncaught exception (exit 1).
+                logger.error("%s", exc)
+                meta = {"stop_reason": "token_not_minted",
+                        "pages_completed": 0,
+                        "pages_failed": list(range(1, len(regions) + 1)),
+                        "regions_requested": regions}
+            else:
+                rows, meta = _RUNNERS[args.mode](session_box, pw, args, pool)
         finally:
             session_box["session"].close()
 

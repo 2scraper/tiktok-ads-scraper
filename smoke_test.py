@@ -2218,6 +2218,148 @@ def check_ci_greps_for_a_sentinel_this_suite_can_actually_emit():
           "nothing in tests.yml checks for the suite's summary line")
 
 
+def check_a_token_that_cannot_be_minted_is_a_transport_failure():
+    """`_prime_session` raises `_TransportError` when the Ad Library never
+    hands the page an `x-ccl-str` token — a page that never became ready, or
+    a browser that closed under it. Measured 2026-11-30 with all three
+    engines against a page that never became ready: nothing caught it, so
+    the run ended as an uncaught exception (exit 1) instead of exit 5. The
+    re-mint after a rotation inside the run had the same hole, and took the
+    rows already gathered with it."""
+    served = payload("de_page1")
+    for name in ENGINES:
+        engine = _import_engine(name)
+        if engine is None:
+            skip(name, "engine library absent")
+            continue
+
+        def no_token(session, args, url):
+            raise engine._TransportError("could not mint an `x-ccl-str` "
+                                         "token from " + url)
+
+        def run(body):
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                try:
+                    return body(), None
+                except Exception as exc:               # noqa: BLE001
+                    return None, exc
+
+        # 1. The first mint, before any page: exit 5, nothing written.
+        def first_mint():
+            saved = (engine._driver_context, engine._open_session,
+                     engine._prime_session)
+
+            class FakeSession:
+                proxy_url = None
+
+                def close(self):
+                    pass
+
+            engine._driver_context = _NullContext
+            engine._open_session = lambda pw, args, pool: FakeSession()
+            engine._prime_session = no_token
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    args = _fault_args(engine, region="DE,FR",
+                                       out=os.path.join(tmp, "o"))
+                    rc = engine.scrape(args)
+                    meta = json.load(open(os.path.join(
+                        tmp, "o.latest_attempt.meta.json"))) if os.path.exists(
+                        os.path.join(tmp, "o.latest_attempt.meta.json")) else {}
+                    return rc, os.path.exists(os.path.join(tmp, "o.json")), meta
+            finally:
+                (engine._driver_context, engine._open_session,
+                 engine._prime_session) = saved
+
+        out, crashed = run(first_mint)
+        rc, written, meta = out or (1, False, {})
+        equal("%s: no token at the start exits 5" % name, rc,
+              output_writer.EXIT_FETCH_FAILED)
+        check("%s: ...not as a crash" % name, crashed is None,
+              "%s: %s" % (type(crashed).__name__, crashed))
+        check("%s: ...and writes no rows" % name, not written)
+
+        # 2. A re-mint inside the policy fails on region 2: region 1 kept.
+        def fetch(box, pw, args, pool, url, body, label):
+            if label.startswith("FR"):
+                no_token(None, args, url)
+            return 200, served, product_parser.STATE_CONTENT, False
+
+        def mid_run(FakeSession):
+            args = _fault_args(engine, region="DE,FR", pages=1)
+            box = {"session": FakeSession(), "prime_url": "u"}
+            return engine._run_ads(box, None, args, None)
+
+        out, crashed = run(lambda: _with_stubs(engine, fetch, mid_run))
+        check("%s: a failed re-mint mid-run is not a crash" % name,
+              crashed is None, "%s: %s" % (type(crashed).__name__, crashed))
+        rows_, meta = out or ([], {})
+        check("%s: ...region 1's ads are kept" % name, len(rows_) > 0)
+        equal("%s: ...region 2 is the failed one" % name,
+              meta.get("pages_failed"), [2])
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = output_writer.finish_run(
+                    rows_, os.path.join(tmp, "out"), "json", False,
+                    blocked=bool(meta.get("blocked")),
+                    stop_reason=meta.get("stop_reason", "crash"),
+                    pages_requested=2,
+                    pages_completed=int(meta.get("pages_completed") or 0),
+                    pages_failed=meta.get("pages_failed") or None,
+                    start_url="u", final_url="u")
+        equal("%s: ...and the run exits 6" % name, rc,
+              output_writer.EXIT_PARTIAL)
+
+        # 3. The re-mint after a per-page rotation between regions.
+        exits = ["http:" + "//" + "u" + ":" + "p" + "@one.example:1",
+                 "http:" + "//" + "u" + ":" + "p" + "@two.example:2"]
+
+        def rotated(FakeSession):
+            engine._prime_session = no_token  # restored by _with_stubs
+            args = _fault_args(engine, region="DE,FR", pages=1,
+                               proxy_rotate="per-page")
+            box = {"session": FakeSession(), "prime_url": "u"}
+            return engine._run_ads(box, None, args, proxy_pool.ProxyPool(
+                exits, rotate="per-page"))
+
+        def both(box, pw, args, pool, url, body, label):
+            return 200, served, product_parser.STATE_CONTENT, False
+
+        out, crashed = run(lambda: _with_stubs(engine, both, rotated))
+        check("%s: a failed mint on a rotated exit is not a crash" % name,
+              crashed is None, "%s: %s" % (type(crashed).__name__, crashed))
+        equal("%s: ...and region 2 is still asked for" % name,
+              sorted((out or ([], {}))[1].get("ads_per_region") or {}),
+              ["DE", "FR"])
+
+    engine = _import_engine("playwright_scraper")
+    if engine is None:
+        return
+    # 4. Playwright: the browser closes while the token is awaited.
+    closed = type("TargetClosedError", (engine.DriverError[0],), {})(
+        "Page.wait_for_timeout: Target page, context or browser has been "
+        "closed")
+
+    def wait(ms):
+        raise closed
+
+    page = types.SimpleNamespace(
+        on=lambda *a: None, remove_listener=lambda *a: None,
+        locator=lambda sel: types.SimpleNamespace(all=lambda: []),
+        wait_for_timeout=wait)
+    session = engine._BrowserSession(None, None, page, None, "", None)
+    try:
+        session.capture_search_token("/search", "x-ccl-str")
+        raised = None
+    except Exception as exc:                           # noqa: BLE001
+        raised = exc
+    check("playwright_scraper: a browser closed while minting is a "
+          "_TransportError", isinstance(raised, engine._TransportError),
+          "got %r" % raised)
+
+
 def main():
     global VERBOSE
     parser = argparse.ArgumentParser(description="tiktok-ads-scraper offline suite")
