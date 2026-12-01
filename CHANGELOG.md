@@ -8,6 +8,13 @@ a default changes in one, the note leads with it.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run that cannot mint the `x-ccl-str` token no longer ends as a crash.**
+  > Behaviour change: such a run now exits **5** (no ads obtained), instead of **1** (uncaught exception). If the token fails again later in the run, after ads were gathered, it exits **6** with those ads written.
+
+  Measured 2026-11-30 with all three engines against a page that never became ready: the `could not mint an x-ccl-str token` error from the session start escaped `scrape()` as an uncaught exception. The same error from a new mint later in the run (after an exit rotation or a transport switch) escaped too and discarded the ads already gathered; now that region is recorded in `pages_failed` and the run carries on. In Playwright, a browser that closed while the token was awaited raised `TargetClosedError` the same way; it is now the same transport failure.
+
 ### Changed
 
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
