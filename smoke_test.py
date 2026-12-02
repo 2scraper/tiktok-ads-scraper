@@ -3845,6 +3845,47 @@ def check_the_page_client_parameters_ride_along():
           PAGE_SEARCH_BODY)
 
 
+def check_a_remote_playwright_browser_searches_from_inside_the_page():
+    """Over `--cdp-endpoint`, `context.request` leaves from THIS machine,
+    not from the Scraping Browser's exit, and after the shape captcha was
+    solved in the remote page every search it sent answered HTTP 421
+    (2026-12-02). A remote session posts from inside the page instead."""
+    engine = _import_engine("playwright_scraper")
+    if engine is None:
+        skip("playwright_scraper", "engine library absent")
+        return
+    source = inspect.getsource(engine._connect_remote)
+    check("the remote session is built to fetch in the page",
+          "fetch_in_page=True" in source)
+    sent = []
+
+    def evaluate(js, spec=None):
+        sent.append((js, spec))
+        return {"status": 200, "text": "",
+                "headers": {"bdturing-verify": SHAPE_GATE,
+                            "x-vc-bdturing-parameters": None}}
+
+    page = types.SimpleNamespace(evaluate=evaluate)
+    context = types.SimpleNamespace()          # no `.request` to fall back on
+    session = engine._BrowserSession(None, context, page, None, "", None,
+                                     owns_context=False, fetch_in_page=True)
+    status, body = session.post_json("https://library.tiktok.com/api/v1/"
+                                     "search?region=DE", {"x-ccl-str": "t"},
+                                     {"query": ""})
+    equal("the in-page post returns the status and the empty body",
+          (status, body), (200, ""))
+    equal("...with the verify header kept for the classifier",
+          session.last_headers, {"bdturing-verify": SHAPE_GATE})
+    equal("...so the answer reads as the shape captcha",
+          product_parser.detect_page_state(body, status, "u",
+                                           session.last_headers),
+          product_parser.STATE_SHAPE_CAPTCHA)
+    check("...and the request went through the page's fetch",
+          sent and sent[0][0] == engine._FETCH_JS
+          and sent[0][1]["method"] == "POST"
+          and json.loads(sent[0][1]["body"]) == {"query": ""})
+
+
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")
           and callable(v) and k != "check"]
 

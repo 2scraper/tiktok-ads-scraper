@@ -171,6 +171,30 @@ def _proxy_failure(exc: Exception) -> str:
     return ""
 
 
+# A `fetch` made from inside the page, for a REMOTE browser.
+#
+# `context.request` is Playwright's own HTTP client, and it runs where the
+# Playwright driver runs — on this machine — with the context's cookies.
+# Over `--cdp-endpoint` that is a different address from the Scraping
+# Browser's exit, and measured 2026-12-02 it was refused: after the shape
+# captcha was solved in the remote page, every search sent through
+# `context.request` answered HTTP 421, while the same request from a local
+# browser was served. From inside the page it leaves from the exit that
+# solved the captcha. A function EXPRESSION, as the other two engines use.
+_FETCH_JS = """
+async (spec) => {
+  const init = {method: spec.method, headers: spec.headers,
+                credentials: 'include'};
+  if (spec.body) { init.body = spec.body; }
+  const response = await fetch(spec.url, init);
+  return {status: response.status, text: await response.text(),
+          headers: {'bdturing-verify': response.headers.get('bdturing-verify'),
+                    'x-vc-bdturing-parameters':
+                      response.headers.get('x-vc-bdturing-parameters')}};
+}
+"""
+
+
 class _BrowserSession:
     """A browser, a context on tiktok.com, and the request API bound to it.
 
@@ -182,8 +206,11 @@ class _BrowserSession:
 
     def __init__(self, browser, context, page, proxy_url: Optional[str],
                  client_version: str, user_agent: Optional[str],
-                 owns_context: bool = True):
+                 owns_context: bool = True, fetch_in_page: bool = False):
         self.browser = browser
+        # True over `--cdp-endpoint`: requests go out from inside the
+        # remote page (see `_FETCH_JS`), not from this machine.
+        self.fetch_in_page = fetch_in_page
         self.context = context
         self.page = page
         self.proxy_url = proxy_url
@@ -212,6 +239,8 @@ class _BrowserSession:
     def post_json(self, url: str, headers: Dict[str, str],
                   body: Dict[str, Any]) -> Tuple[Optional[int], Any]:
         self.last_headers = {}
+        if self.fetch_in_page:
+            return self._post_in_page(url, headers, body)
         try:
             response = self.context.request.post(
                 url, headers=headers, data=body, timeout=REQUEST_TIMEOUT_MS)
@@ -230,6 +259,24 @@ class _BrowserSession:
                 return status, response.text()
             except Exception:
                 return status, None
+
+    def _post_in_page(self, url: str, headers: Dict[str, str],
+                      body: Dict[str, Any]) -> Tuple[Optional[int], Any]:
+        spec = {"url": url, "method": "POST", "headers": headers,
+                "body": json.dumps(body)}
+        try:
+            result = self.page.evaluate(_FETCH_JS, spec) or {}
+        except DriverError as exc:
+            raise _TransportError(_mask_credentials(exc)) from exc
+        self.last_headers = {k: v for k, v in
+                             (result.get("headers") or {}).items() if v}
+        status, text = result.get("status"), result.get("text")
+        try:
+            return status, json.loads(text) if text else text
+        except (TypeError, ValueError):
+            # A refusal is not JSON. Hand the body back as text so the
+            # classifier can name it rather than the run dying on a decode.
+            return status, text
 
     def goto(self, url: str) -> Optional[int]:
         response = self.page.goto(url, timeout=NAVIGATION_TIMEOUT_MS,
@@ -566,7 +613,7 @@ def _connect_remote(pw, args) -> _BrowserSession:
     page = context.pages[0] if context.pages else context.new_page()
     return _BrowserSession(browser, context, page, None,
                            "", None,
-                           owns_context=not adopted)
+                           owns_context=not adopted, fetch_in_page=True)
 
 
 def _open_http(args, pool: Optional[ProxyPool]) -> HttpSession:
