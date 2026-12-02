@@ -344,6 +344,47 @@ jobs:
       # The browser is remote, so no local Chromium is installed. One page
       # per region: a profile allows one live connection, and the cursor is
       # the free job's to exercise once this route answers again.
+      # Diagnostic, independent of the scraper: open the library the way the
+      # site itself does once a search is chosen (the full query in the URL,
+      # which makes the page send its own /api/v1/search), and print the
+      # status and size of each answer. A clicked Search on the bare page
+      # sent no search request at all on 2026-12-02.
+      - name: "Probe: the page's own search, through the profile"
+        if: env.HAVE_CDP == 'true'
+        continue-on-error: true
+        env:
+          TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
+        run: |
+          python - <<'PY'
+          import os, time
+          from playwright.sync_api import sync_playwright
+          now = int(time.time() * 1000)
+          start = now - 30 * 86400 * 1000
+          with sync_playwright() as pw:
+              browser = pw.chromium.connect_over_cdp(os.environ["TIKTOK_CDP_ENDPOINT"])
+              page = browser.contexts[0].new_page() if browser.contexts else browser.new_page()
+              for region in ("DE", "FR", "GB"):
+                  seen = []
+                  def on_resp(r, seen=seen):
+                      if "/api/v1/search" in r.url:
+                          try:
+                              body = r.body()
+                          except Exception as exc:  # noqa: BLE001
+                              body = b""
+                          seen.append((r.status, len(body), body[:80]))
+                  page.on("response", on_resp)
+                  page.goto(f"https://library.tiktok.com/ads?region={region}"
+                            f"&start_time={start}&end_time={now}&adv_name="
+                            "&adv_biz_ids=&query_type=&sort_type=last_shown_date,desc",
+                            wait_until="domcontentloaded", timeout=60000)
+                  page.wait_for_timeout(15000)
+                  page.remove_listener("response", on_resp)
+                  print(f"probe {region}: " + (", ".join(
+                      f"HTTP {s} {n} bytes {h!r}" for s, n, h in seen)
+                      or "the page sent no /api/v1/search request"))
+              browser.close()
+          PY
+
       - name: Scrape three regions through the Scraping Browser
         if: env.HAVE_CDP == 'true'
         id: run
