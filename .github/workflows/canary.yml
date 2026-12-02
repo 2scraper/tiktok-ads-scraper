@@ -349,40 +349,60 @@ jobs:
       # which makes the page send its own /api/v1/search), and print the
       # status and size of each answer. A clicked Search on the bare page
       # sent no search request at all on 2026-12-02.
-      - name: "Probe: the page's own search, through the profile"
+      - name: "Probe: the page's own search, through the profile, per exit country"
         if: env.HAVE_CDP == 'true'
         continue-on-error: true
         env:
           TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
+          PROBE_COUNTRIES: ${{ vars.TIKTOK_PROBE_COUNTRIES || 'de fr nl us' }}
         run: |
           python - <<'PY'
-          import os, time
+          import os, re, time
           from playwright.sync_api import sync_playwright
+          endpoint = os.environ["TIKTOK_CDP_ENDPOINT"]
           now = int(time.time() * 1000)
           start = now - 30 * 86400 * 1000
-          with sync_playwright() as pw:
-              browser = pw.chromium.connect_over_cdp(os.environ["TIKTOK_CDP_ENDPOINT"])
-              page = browser.contexts[0].new_page() if browser.contexts else browser.new_page()
-              for region in ("DE", "FR", "GB"):
-                  seen = []
-                  def on_resp(r, seen=seen):
-                      if "/api/v1/search" in r.url:
-                          try:
-                              body = r.body()
-                          except Exception as exc:  # noqa: BLE001
-                              body = b""
-                          seen.append((r.status, len(body), body[:80]))
-                  page.on("response", on_resp)
-                  page.goto(f"https://library.tiktok.com/ads?region={region}"
-                            f"&start_time={start}&end_time={now}&adv_name="
-                            "&adv_biz_ids=&query_type=&sort_type=last_shown_date,desc",
-                            wait_until="domcontentloaded", timeout=60000)
-                  page.wait_for_timeout(15000)
-                  page.remove_listener("response", on_resp)
-                  print(f"probe {region}: " + (", ".join(
-                      f"HTTP {s} {n} bytes {h!r}" for s, n, h in seen)
-                      or "the page sent no /api/v1/search request"))
-              browser.close()
+          url = (f"https://library.tiktok.com/ads?region=DE&start_time={start}"
+                 f"&end_time={now}&adv_name=&adv_biz_ids=&query_type="
+                 "&sort_type=last_shown_date,desc")
+          for cc in os.environ["PROBE_COUNTRIES"].split():
+              # The exit country is the login's -country-xx- segment; the
+              # endpoint itself is never printed.
+              ep = re.sub(r"-country-[a-z]{2}(?=-|:)", f"-country-{cc}", endpoint, count=1)
+              seen = {"search": [], "captcha_get": 0}
+              try:
+                  with sync_playwright() as pw:
+                      browser = pw.chromium.connect_over_cdp(ep, timeout=60000)
+                      ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                      page = ctx.new_page()
+                      def on_resp(r):
+                          if "/api/v1/search" in r.url:
+                              try:
+                                  n = len(r.body())
+                              except Exception:  # noqa: BLE001
+                                  n = -1
+                              gate = r.headers.get("bdturing-verify", "")
+                              sub = re.search(r'"subtype":"([^"]*)"', gate)
+                              seen["search"].append((r.status, n, sub.group(1) if sub else "-"))
+                          if "captcha/get" in r.url:
+                              seen["captcha_get"] += 1
+                      page.on("response", on_resp)
+                      page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(15000)
+                      body = page.inner_text("body")
+                      prompt = "same shape" in body or "Select" in body and "objects" in body
+                      total = re.search(r"Total ads:\s*([\d,]+)", body)
+                      page.screenshot(path=f"probe_{cc}.png")
+                      browser.close()
+                  print(f"exit {cc}: search {seen['search'] or 'none'}; "
+                        f"captcha/get calls {seen['captcha_get']}; "
+                        f"shape prompt on page {prompt}; "
+                        f"Total ads {total.group(1) if total else '?'}")
+              except Exception as exc:  # noqa: BLE001
+                  # A rewritten endpoint is not the secret GitHub masks:
+                  # strip any userinfo from the message before printing it.
+                  msg = re.sub(r"//[^@/\s]+@", "//***@", str(exc).splitlines()[0])
+                  print(f"exit {cc}: could not run ({type(exc).__name__}: {msg[:160]})")
           PY
 
       - name: Scrape three regions through the Scraping Browser
@@ -443,4 +463,5 @@ jobs:
             canary_cdp.meta.json
             canary_cdp_ads_*.json
             canary_cdp_run.log
+            probe_*.png
           retention-days: 7
