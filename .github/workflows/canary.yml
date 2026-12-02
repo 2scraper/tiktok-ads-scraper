@@ -454,6 +454,9 @@ jobs:
                 f"status {meta['status']}")
           PY
 
+      # Not the run log: it is written by tee, past GitHub's masking, and the
+      # scraper's own redaction hides the endpoint's password but not its
+      # login (seen 2026-12-02 on a connect failure).
       - uses: actions/upload-artifact@v4
         if: always() && env.HAVE_CDP == 'true'
         with:
@@ -462,6 +465,5 @@ jobs:
             canary_cdp.json
             canary_cdp.meta.json
             canary_cdp_ads_*.json
-            canary_cdp_run.log
             probe_*.png
           retention-days: 7
