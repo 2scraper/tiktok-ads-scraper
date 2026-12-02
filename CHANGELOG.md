@@ -17,6 +17,7 @@ a default changes in one, the note leads with it.
 
 ### Changed
 
+- CI only: a canary run that writes no output now fails with its exit code, the scraper's own "why each region stopped" line and, when every dumped search response is empty, a note that the Ad Library answered with an empty body. It used to stop on a `FileNotFoundError` for the missing sidecar (2026-11-23 and 2026-11-30), which said nothing about the cause. The run's log is kept as `canary_run.log` in the artifact.
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
 - CI only: the canary now runs weekly (Mondays 06:39 UTC) instead of daily, and on a manual dispatch.

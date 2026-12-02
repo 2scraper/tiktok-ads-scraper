@@ -70,16 +70,43 @@ jobs:
           # --dump-html keeps the exact payloads, so a red run can be
           # diagnosed from the artifact (a short page under a huge `total`,
           # or an ad with no creative) rather than guessed at.
+          # The log is kept (and uploaded) so a run that wrote nothing still
+          # says why; PIPESTATUS is the scraper's exit code, not tee's.
           python playwright_scraper.py --region DE,FR,GB --pages 2 \
-            --delay 0.3 --format both --out canary_ads --dump-html
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+            --delay 0.3 --format both --out canary_ads --dump-html \
+            2>&1 | tee canary_run.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Assert what the run actually produced
         run: |
           python - <<'PY'
-          import glob, json, re, sys
+          import glob, json, os, re, sys
 
           rc = int("${{ steps.run.outputs.exit_code }}")
+
+          # A run that obtains nothing writes no output and no sidecar, so
+          # the previous good file is never replaced with an empty one. Say
+          # that, with the scraper's own reason, instead of a traceback on
+          # the missing file (2026-11-23 and 2026-11-30 failed that way).
+          if not os.path.exists("canary_ads.meta.json"):
+              meaning = {1: "crash", 2: "bad usage", 3: "blocked",
+                         4: "nothing matched", 5: "nothing obtained",
+                         6: "partial"}.get(rc, "unexpected")
+              print(f"::error::canary FAILED: exit {rc} ({meaning}); the "
+                    f"run wrote no output, so there is nothing to assert")
+              if os.path.exists("canary_run.log"):
+                  for line in open("canary_run.log", errors="replace"):
+                      if "why each region stopped" in line:
+                          print("  - " + line.strip())
+              dumped = {p: os.path.getsize(p) for p in
+                        sorted(glob.glob("canary_ads_ads_*_p*.json"))}
+              if dumped and not any(dumped.values()):
+                  print("  - every dumped search response is EMPTY (HTTP "
+                        "200, 0 bytes): the Ad Library answered this "
+                        "runner with an empty body, the `empty_success` "
+                        "state, which the scraper counts as blocked")
+              sys.exit(1)
+
           meta = json.load(open("canary_ads.meta.json"))
           rows = json.load(open("canary_ads.json"))
           fail = []
@@ -269,6 +296,7 @@ jobs:
             canary_ads.meta.json
             canary_ads_ads_*.json
             canary_kw.meta.json
+            canary_run.log
           retention-days: 7
 
   # NO paid job here, deliberately.
