@@ -1444,9 +1444,9 @@ def scrape(args) -> int:
     overlap = meta.get("ads_seen_twice")
     if overlap:
         logger.info("%d ad(s) arrived on more than one cursor page and were "
-                    "kept once. The library is a live feed ordered by "
-                    "creation time, so a new ad between two requests shifts "
-                    "the window — this is the site working, not a fault.",
+                    "kept once. The library is a live feed ordered by when "
+                    "an ad was last shown, so an ad shown between two "
+                    "requests shifts the window — this is the site working, not a fault.",
                     overlap)
 
     stopped = meta.get("why_each_region_stopped") or {}
