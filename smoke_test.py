@@ -391,6 +391,20 @@ def _with_stubs(engine, fetch, body):
 # ---------------------------------------------------------------------------
 
 
+def check_http_transport_masks_the_login():
+    """The plain-HTTPS transport's masker hid the password and kept the
+    login, which for a 2Captcha proxy names the account (2026-12-02)."""
+    import http_transport
+    masked = http_transport._mask(
+        "proxy http://acct42-region-de" + ":" + "pw@exit.example:2334 failed")
+    check("http_transport masks the proxy password",
+          "pw@" not in masked, masked)
+    check("http_transport masks the proxy LOGIN as well",
+          "acct42" not in masked, masked)
+    check("http_transport keeps the exit",
+          "exit.example:2334" in masked, masked)
+
+
 def check_offset_is_a_decoy_and_the_cursor_is_not():
     """The trap this repo exists to not fall into.
 

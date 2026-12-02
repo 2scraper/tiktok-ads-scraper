@@ -10,6 +10,7 @@ a default changes in one, the note leads with it.
 
 ### Fixed
 
+- **A proxy's or Scraping Browser endpoint's login is no longer printed in logs.** The credential masker replaced the password with `***` but kept the login, which names the 2Captcha account (and, for a Scraping Browser endpoint, the profile). Logged URLs now read `***:***@host:port`. Seen 2026-12-02 in this family's public CI logs.
 - **A Scraping Browser that refuses the connection no longer ends the run as a crash, and its login is no longer printed.**
   > Behaviour change: a run whose browser cannot start — a remote profile answering `profile_locked` or a 500 on the connection — now exits **5** (`stop_reason: browser_start_failed`, nothing written) instead of **1** (uncaught exception), in the Playwright and pyppeteer engines.
 
