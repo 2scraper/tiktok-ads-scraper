@@ -259,6 +259,12 @@ no key at all.
 bare GitHub runner with no secrets**, and is expected green — the README's
 central claim under test every week.
 
+A second job runs the same scrape through a 2Captcha Scraping Browser
+profile when the `TIKTOK_CDP_ENDPOINT` repository secret is set, and fails
+naming the secret when it is not. It was added on 2026-12-02, after the Ad
+Library's search began answering datacentre addresses — this runner
+included — with an empty body (HTTP 200, 0 bytes) from 2026-11-23.
+
 ---
 
 ## Guides

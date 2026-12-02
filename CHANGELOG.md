@@ -21,6 +21,7 @@ a default changes in one, the note leads with it.
 
 ### Changed
 
+- CI only: the canary has a second job that runs the same scrape through a 2Captcha Scraping Browser profile from the `TIKTOK_CDP_ENDPOINT` repository secret, and fails naming the secret when it is not set. The free job is unchanged. Since 2026-11-23 the Ad Library's search answers datacentre addresses with an empty body (measured 2026-12-02 from a Hetzner server, even for the page's own request), so the free job alone cannot tell a site change from an address refusal.
 - CI only: a canary run that writes no output now fails with its exit code, the scraper's own "why each region stopped" line and, when every dumped search response is empty, a note that the Ad Library answered with an empty body. It used to stop on a `FileNotFoundError` for the missing sidecar (2026-11-23 and 2026-11-30), which said nothing about the cause. The run's log is kept as `canary_run.log` in the artifact.
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
