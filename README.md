@@ -25,9 +25,12 @@ for the search's captcha (since 2026-11-23).
 - **A 2Captcha API key** (`TWOCAPTCHA_KEY`), since 2026-11-23: every search
   is answered with TikTok's 3D shape captcha, and the engines solve it — see
   [Captchas](#captchas). Without a key the run exits `3` (blocked).
-- No TikTok account and no proxy. A 2Captcha Scraping Browser API profile
-  (`--cdp-endpoint`) can stand in for the local browser; it met the same
-  captcha on 2026-12-02.
+- No TikTok account and no proxy. Through a 2Captcha Scraping Browser API
+  profile (`--cdp-endpoint`) the same captcha appeared and was solved on
+  2026-12-02, but the run's own searches were then refused (HTTP 421) while
+  Playwright sent them from this machine; they are now sent from inside the
+  remote page, which has not yet been verified live (the endpoint answered
+  HTTP 500 to every connection afterwards).
 
 `library.tiktok.com` is TikTok's advertising transparency library, run to
 satisfy EU/EEA obligations. Its search endpoint is a plain POST. Measured
@@ -81,7 +84,9 @@ solve it in the page:
 4. after "Verification complete", open the search again — the page's own
    retried search got HTTP 421 — and keep the token it sends.
 
-Measured 2026-12-02: about **$0.0012 a solve**, 16–79 s each, ACCEPTANCE.
+Measured 2026-12-02 on GitHub runners: about **$0.0012 a solve** and
+16–79 s each; 8 of 13 answers were accepted, and a run needed one to three
+solves.
 Each image is one paid solve, and every solve counts against
 `--max-solves` (default **6** for the whole run; up to 3 for one page).
 `--solve-captcha never`, no key, or a spent budget stop solving and the run

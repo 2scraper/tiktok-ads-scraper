@@ -170,8 +170,8 @@ STATE_POLICY = {
                           "parse": False},
     # HTTP 200, an empty body and a `bdturing-verify` header of subtype
     # `3d`: the "Select 2 objects that are the same shape" dialog. `solve`
-    # is True — a 2Captcha CoordinatesTask answers it (2 of 4 accepted,
-    # 2026-12-02) — and the engines solve it in the page, where the dialog
+    # is True — a 2Captcha CoordinatesTask answers it (8 of 13 answers
+    # accepted, 2026-12-02) — and the engines solve it in the page, where the dialog
     # is, then open the search again. `blocked` is True so a run that could
     # not solve it (no key, `--solve-captcha never`, the budget spent)
     # reports exit 3, or 6 with rows, rather than an empty region.
@@ -262,9 +262,9 @@ BLOCK_RETRIES_WITHOUT_POOL = 1
 #
 # THREE per page, not one, because of what a refusal is on this site. A
 # refused answer to the 3D shape captcha loads a NEW image — a new
-# challenge, not the same one bought twice — and 2 of 4 answers were
-# accepted on 2026-12-02. At one per page, half of all runs would end at
-# their first refusal.
+# challenge, not the same one bought twice — and 8 of 13 answers were
+# accepted on 2026-12-02. At one per page, roughly two runs in five would
+# end at their first refusal.
 SOLVES_PER_PAGE = 3
 
 # The whole run's allowance, `--max-solves`. The per-page budget stops one

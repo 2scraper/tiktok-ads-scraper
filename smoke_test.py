@@ -1697,9 +1697,9 @@ def check_every_solve_is_counted_against_the_budget():
     equal("createTask for a shape is bought from one place only",
           module_source.count("= create_task("), 1)
 
-    # Three a page, because a refused shape answer is a NEW image (2 of 4
-    # accepted, 2026-12-02): one would end half of all runs at their first
-    # refusal. The run's cap is what limits money.
+    # Three a page, because a refused shape answer is a NEW image (8 of 13
+    # accepted, 2026-12-02): one would end about two runs in five at their
+    # first refusal. The run's cap is what limits money.
     equal("at most three purchases per page", page_flow.SOLVES_PER_PAGE, 3)
 
 
@@ -3575,7 +3575,7 @@ def check_every_shape_solve_is_bought_through_the_budget():
 
     A refused answer loads a NEW image, so one dialog can cost several
     solves; the loop is where a budget that is only checked once would
-    leak (2 of 4 answers were refused on 2026-12-02).
+    leak (5 of 13 answers were refused on 2026-12-02).
     """
     import captcha_solver as C
     bought, reported = [], []
