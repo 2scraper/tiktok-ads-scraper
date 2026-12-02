@@ -299,14 +299,107 @@ jobs:
             canary_run.log
           retention-days: 7
 
-  # NO paid job here, deliberately.
-  #
-  # The sibling repos have one that skips without a key. This repo has no
-  # Scraper API path at all: that service fetches a URL and hands back what
-  # the site returned, and the Ad Library's search is a POST gated by a
-  # header only its own page JavaScript mints. A service that renders a URL
-  # cannot produce one for a request it is not making.
-  #
-  # Saying that here rather than shipping a job that would skip forever
-  # (a check that is always the same teaches everyone to
-  # ignore checks).
+  # No Scraper API job, deliberately: this repo has no Scraper API path at
+  # all. That service fetches a URL and hands back what the site returned,
+  # and the Ad Library's search is a POST gated by a header only its own
+  # page JavaScript mints. A service that renders a URL cannot produce one
+  # for a request it is not making.
+
+  # The same scrape through a 2Captcha Scraping Browser profile, beside the
+  # free job above rather than instead of it. Since 2026-11-23 the Ad
+  # Library's search answers HTTP 200 with an empty body from datacentre
+  # addresses — measured 2026-12-02 from a Hetzner server, even for the
+  # page's OWN request, headless or headful, with cookies accepted or not —
+  # and a GitHub runner is one. This job is the measurement from a
+  # non-datacentre exit. The secret is the variable the code reads
+  # (TIKTOK_CDP_ENDPOINT, an EU country such as country-de); without it the
+  # job fails and names it, since a skipped check is not a tested success.
+  ads-cdp:
+    name: the same scrape through a Scraping Browser profile (TIKTOK_CDP_ENDPOINT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HAVE_CDP: ${{ secrets.TIKTOK_CDP_ENDPOINT != '' }}
+    steps:
+      - name: Fail — no TIKTOK_CDP_ENDPOINT secret configured
+        if: env.HAVE_CDP != 'true'
+        run: |
+          echo "::error::Missing secret TIKTOK_CDP_ENDPOINT — this job cannot reach the Ad Library from a non-datacentre exit and has tested nothing."
+          echo "Set it with:  gh secret set TIKTOK_CDP_ENDPOINT --repo 2scraper/tiktok-ads-scraper"
+          exit 1
+
+      - uses: actions/checkout@v4
+        if: env.HAVE_CDP == 'true'
+      - uses: actions/setup-python@v5
+        if: env.HAVE_CDP == 'true'
+        with:
+          python-version: "3.13"
+
+      - name: Install the core and the Playwright engine
+        if: env.HAVE_CDP == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-playwright.txt
+
+      # The browser is remote, so no local Chromium is installed. One page
+      # per region: a profile allows one live connection, and the cursor is
+      # the free job's to exercise once this route answers again.
+      - name: Scrape three regions through the Scraping Browser
+        if: env.HAVE_CDP == 'true'
+        id: run
+        env:
+          TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
+        run: |
+          set +e
+          python playwright_scraper.py --region DE,FR,GB --pages 1 \
+            --delay 0.3 --format json --out canary_cdp --dump-html \
+            2>&1 | tee canary_cdp_run.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Require ads from every region
+        if: env.HAVE_CDP == 'true'
+        run: |
+          python - <<'PY'
+          import glob, json, os, sys
+          rc = int("${{ steps.run.outputs.exit_code }}")
+          if not os.path.exists("canary_cdp.meta.json"):
+              print(f"::error::exit {rc}: the run wrote no output")
+              for line in open("canary_cdp_run.log", errors="replace"):
+                  if "why each region stopped" in line:
+                      print("  - " + line.strip())
+              dumped = {p: os.path.getsize(p)
+                        for p in glob.glob("canary_cdp_ads_*_p*.json")}
+              if dumped and not any(dumped.values()):
+                  print("  - every search response is EMPTY (HTTP 200, 0 "
+                        "bytes), through the Scraping Browser too")
+              sys.exit(1)
+          meta = json.load(open("canary_cdp.meta.json"))
+          rows = json.load(open("canary_cdp.json"))
+          fail = []
+          if rc != 0:
+              fail.append(f"exit {rc}")
+          if meta.get("status") != "complete":
+              fail.append(f"status {meta.get('status')!r}")
+          for region in ("DE", "FR", "GB"):
+              got = sum(1 for r in rows if r.get("region") == region)
+              if got < 1:
+                  fail.append(f"{region}: no ads")
+          if fail:
+              print("::error::Scraping Browser canary FAILED")
+              for line in fail:
+                  print(f"  - {line}")
+              sys.exit(1)
+          print(f"Scraping Browser canary OK: {len(rows)} ads, "
+                f"status {meta['status']}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAVE_CDP == 'true'
+        with:
+          name: canary-ads-cdp
+          path: |
+            canary_cdp.json
+            canary_cdp.meta.json
+            canary_cdp_ads_*.json
+            canary_cdp_run.log
+          retention-days: 7
