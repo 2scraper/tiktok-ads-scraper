@@ -6,24 +6,33 @@
 [![python](https://img.shields.io/badge/python-3.9%20%7C%203.12-blue)](pyproject.toml)
 [![licence](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
 [![engines](https://img.shields.io/badge/engines-Playwright%20%7C%20Selenium%20%7C%20pyppeteer%20%7C%20CDP-informational)](#quick-start)
-[![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen)](#you-do-not-need-a-key-a-proxy-or-an-account)
+[![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen)](#requirements)
 
-**TikTok ads scraper** — an open-source (MIT) Python tool that reads the TikTok Ad Library, TikTok's EU ad library at library.tiktok.com and writes each ad's advertiser, creatives and media URLs, first and last shown dates and TikTok's audience bucket, across 33 regions, to JSON or CSV. Measured 2026-09-22 from a bare datacentre address, the library's search was served with no key, proxy or account, but one header minted by the library's own JavaScript gates it, so a browser is a prerequisite. Use it to build a dataset of ads by region or advertiser, or compare two runs with `diff_runs.py`.
+**TikTok ads scraper** — an open-source (MIT) Python tool that reads the TikTok Ad Library, TikTok's EU ad library at library.tiktok.com and writes each ad's advertiser, creatives and media URLs, first and last shown dates and TikTok's audience bucket, across 33 regions, to JSON or CSV. It needs no account and no proxy. One header minted by the library's own JavaScript gates the search, so a browser is a prerequisite, and since 2026-11-23 the search is also behind a 3D shape captcha, which the engines solve through a 2Captcha API key (measured 2026-12-02). Use it to build a dataset of ads by region or advertiser, or compare two runs with `diff_runs.py`.
 
 Extract advertisements from **TikTok's EU Ad Library** — the advertiser,
 the creatives, the dates an ad ran, TikTok's own audience bucket, and the
 policy reason where an ad was rejected. 33 regions.
 
-Playwright, Selenium or Puppeteer. No key, no account, no proxy.
+Playwright, Selenium or Puppeteer. No account, no proxy; a 2Captcha key
+for the search's captcha (since 2026-11-23).
 
 ---
 
-## You do not need a key, a proxy, or an account
+## Requirements
+
+- One browser engine: Playwright (recommended), Selenium or pyppeteer.
+- **A 2Captcha API key** (`TWOCAPTCHA_KEY`), since 2026-11-23: every search
+  is answered with TikTok's 3D shape captcha, and the engines solve it — see
+  [Captchas](#captchas). Without a key the run exits `3` (blocked).
+- No TikTok account and no proxy. A 2Captcha Scraping Browser API profile
+  (`--cdp-endpoint`) can stand in for the local browser; it met the same
+  captcha on 2026-12-02.
 
 `library.tiktok.com` is TikTok's advertising transparency library, run to
-satisfy EU/EEA obligations. Its search endpoint is a plain POST, served to
-a bare datacentre address with no credentials of any kind. Measured
-**2026-09-22** from Hetzner, Helsinki:
+satisfy EU/EEA obligations. Its search endpoint is a plain POST. Measured
+**2026-09-22** from Hetzner, Helsinki, it was served to a bare datacentre
+address with no credentials of any kind:
 
 | request | result |
 |---|---|
@@ -45,6 +54,48 @@ with that reason rather than failing later on a 421 nobody can interpret.
 
 ---
 
+## Captchas
+
+**Since 2026-11-23 the Ad Library answers every search with TikTok's 3D
+shape captcha.** Measured 2026-12-02 from a GitHub runner and a Hetzner
+server with no proxy, and through a Scraping Browser profile; headless or
+headful; with cookies accepted or declined. The search answers HTTP 200 with
+an **empty body** and a `bdturing-verify` header
+(`{"type":"verify","subtype":"3d",...}`), and the page opens a dialog:
+*"Select 2 objects that are the same shape"*.
+
+The engines name that state `shape_captcha` (it used to read as an empty
+refusal) and, with a key and `--solve-captcha when-blocked` (the default),
+solve it in the page:
+
+1. open the library with the whole search in its address (the page then
+   searches by itself; a clicked Search on the bare page sent no request on
+   2026-12-02);
+2. send the challenge image to 2Captcha's
+   [`CoordinatesTask`](https://2captcha.com/api-docs/coordinates) as PNG
+   (the page's own image is WebP, which the task refuses; the page converts
+   it, so no imaging library is needed), click the two points that come
+   back, and press Confirm;
+3. a refused answer loads a new image: it is reported with
+   `reportIncorrect` and answered again, as a new solve;
+4. after "Verification complete", open the search again — the page's own
+   retried search got HTTP 421 — and keep the token it sends.
+
+Measured 2026-12-02: about **$0.0012 a solve**, 16–79 s each, ACCEPTANCE.
+Each image is one paid solve, and every solve counts against
+`--max-solves` (default **6** for the whole run; up to 3 for one page).
+`--solve-captcha never`, no key, or a spent budget stop solving and the run
+reports it as **blocked** (exit `3`, or `6` with the ads already saved). The
+sidecar records `solves_spent` and `max_solves`.
+
+After a solve the search request must carry the page's own client
+parameters (`aid`, `app_name`, `screen_width`, …): this repo's earlier
+request answered HTTP 421 "system busy" with a fresh token, while the
+page's own request was served (2026-12-02). They are copied from the
+request the page really sent.
+
+---
+
 ## Quick start
 
 ```bash
@@ -53,6 +104,7 @@ cd tiktok-ads-scraper
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt -r requirements-playwright.txt
 ./venv/bin/python -m playwright install chromium
+cp .env.example .env       # then set TWOCAPTCHA_KEY in it (see Captchas)
 ./venv/bin/python playwright_scraper.py --region DE
 ```
 
@@ -197,7 +249,7 @@ return a body that is not JSON at all, while DE, FR and GB return ads.
 | 0 | ok |
 | 1 | crash |
 | 2 | bad usage |
-| 3 | blocked |
+| 3 | blocked — including TikTok's 3D shape captcha left unsolved: no key, `--solve-captcha never`, `--max-solves` spent, or every answer refused |
 | 4 | zero ads — including "the query matched nothing", which is a real answer (the library says `total: 0`) |
 | 5 | the content was never obtained — including a response that states ads exist (`total` above zero or `has_more` true) and carries none |
 | 6 | partial — including a region whose listing was cut short (fewer than twelve ads on a page while the stated total says more remain) |
@@ -243,27 +295,28 @@ python3 env_config.py      # prints what was picked up, WITHOUT printing secrets
 ```
 
 Variables: `TWOCAPTCHA_KEY`, `TIKTOK_CDP_ENDPOINT`, `TIKTOK_PROXY`,
-`TIKTOK_URL`. None of them is needed for this route.
+`TIKTOK_URL`. `TWOCAPTCHA_KEY` is needed since 2026-11-23 for the search's
+captcha (see [Captchas](#captchas)); the others are optional.
 
 The 2Captcha **Scraper API** path is deliberately **not implemented** here,
 and the distinction matters: a service that fetches a URL cannot mint a
 header for a request it is not making. That is a feature request, not a
-limitation of the product — and the three browser engines do the job with
-no key at all.
+limitation of the product — and the three browser engines do the job.
 
 ---
 
 ## The weekly canary
 
-`.github/workflows/canary.yml` runs a real scrape every Monday **from a
-bare GitHub runner with no secrets**, and is expected green — the README's
-central claim under test every week.
+`.github/workflows/canary.yml` runs a real scrape every Monday from a bare
+GitHub runner with no proxy, and is expected green. Since 2026-11-23 that
+runner meets the shape captcha too, so the job passes the
+`TWOCAPTCHA_KEY` repository secret and caps each run at three paid solves
+(`--max-solves 3`); without the secret it fails and names it. It asserts
+that the run recorded its solves and stayed within the cap.
 
 A second job runs the same scrape through a 2Captcha Scraping Browser
-profile when the `TIKTOK_CDP_ENDPOINT` repository secret is set, and fails
-naming the secret when it is not. It was added on 2026-12-02, after the Ad
-Library's search began answering datacentre addresses — this runner
-included — with an empty body (HTTP 200, 0 bytes) from 2026-11-23.
+profile from the `TIKTOK_CDP_ENDPOINT` secret, with the same key, and fails
+naming either secret when it is not set.
 
 ---
 
@@ -299,4 +352,6 @@ MIT. See `LICENSE`.
 
 Captcha solving, the Scraping Browser API, proxies and fingerprints are
 four separately-billed [2Captcha](https://2captcha.com) products behind one
-key. This repo needs none of them, and says so above with the measurement.
+key. This repo uses captcha solving for the search's 3D shape captcha
+(since 2026-11-23); the Scraping Browser API, proxies and fingerprints are
+optional.

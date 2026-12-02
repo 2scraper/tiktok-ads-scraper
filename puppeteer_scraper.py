@@ -1640,7 +1640,9 @@ def parse_args(argv: Optional[List[str]] = None):
     p = argparse.ArgumentParser(
         description="Scrape TikTok's EU Ad Library — advertisers, creatives "
                     "and the dates an ad ran, from the transparency "
-                    "endpoint TikTok serves without a key or an account.")
+                    "endpoint TikTok serves without an account. Since "
+                    "2026-11-23 its search is behind a 3D shape captcha, "
+                    "solved with a 2Captcha key (TWOCAPTCHA_KEY).")
     p.add_argument("--url", default=None,
                    help="A region code, or a comma-separated list of them. "
                         "Kept under the family's flag name; --region is the "

@@ -10,8 +10,9 @@ NOT IMPLEMENTED on this route, and deliberately so. The Ad Library's
 search is a POST gated by an `x-ccl-str` header that only the library's own
 page JavaScript mints; without it the endpoint answers HTTP 421. A service
 that fetches a URL cannot produce a header for a request it is not making.
-This client therefore refuses with that reason. The three browser engines
-need no key.
+This client therefore refuses with that reason. Use the three browser
+engines; since 2026-11-23 they need a 2Captcha key for the search's 3D
+shape captcha.
 
     python3 scraper_api_client.py --url ...
 
@@ -236,15 +237,17 @@ def _run_once(args, attempt: int = 1, attempts: int = 1) -> int:
     returned the request headers would work, and that is a feature
     request rather than a limitation.
 
-    The three browser engines need no key and do this in one page load.
+    The three browser engines do this in one page load (with a 2Captcha
+    key for the 3D shape captcha the search has carried since 2026-11-23).
     """
     logger.error(
         "The Scraper API path is not implemented for TikTok's Ad Library. "
         "Its search endpoint is a POST gated by an `x-ccl-str` header that "
         "only the library's own page JavaScript mints; a service that "
         "fetches a URL cannot produce one, and the endpoint answers HTTP "
-        "421 without it. Use any of the three browser engines — they need "
-        "no key: `python3 playwright_scraper.py --region DE`.")
+        "421 without it. Use any of the three browser engines, with "
+        "TWOCAPTCHA_KEY set for the search's captcha: "
+        "`python3 playwright_scraper.py --region DE`.")
     return EXIT_API_ERROR
 
 

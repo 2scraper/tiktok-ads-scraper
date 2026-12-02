@@ -12,15 +12,18 @@ Selenium's `execute_script` takes a function BODY with an explicit
 module that carried a snippet would acquire one driver's dialect. What the
 engines share here is a NAME for an operation and a decision about it.
 
-TikTok answers a request six ways
----------------------------------
-and five of them want a different response, which is why this module
+TikTok answers a request in several ways
+----------------------------------------
+and most of them want a different response, which is why this module
 exists on this site at all:
 
     content            a search response with ads in it
     no_ads             the query was answered and matched nothing
     token_rejected     HTTP 421 — the x-ccl-str header was missing or stale
     empty_success      HTTP 200, content-length 0 — a REFUSAL
+    shape_captcha      HTTP 200, content-length 0, plus a `bdturing-verify`
+                       header of subtype `3d`: the 3D shape captcha, which
+                       IS solvable (every search since 2026-11-23)
     challenge          the slide-puzzle interstitial
     error              an HTTP status the site gave us
     parse_error        a page the site served that we failed to read — OUR bug

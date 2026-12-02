@@ -25,6 +25,12 @@ slide puzzle (`secsdk-captcha`, `captcha_verify_img_slide`). This module
 does not implement a solver for it, and the engines do not try one — the
 shop's measured way in is a warmed Scraping Browser profile, not a token.
 
+The Ad Library changed on 2026-11-23: every search is now answered with
+ByteDance's 3D shape captcha ("Select 2 objects that are the same shape";
+an empty HTTP 200 carrying a `bdturing-verify` header of subtype `3d`).
+That one IS solved here, by 2Captcha's CoordinatesTask, in
+`solve_shape_captcha` at the end of this file (measured 2026-12-02).
+
 The machinery below — the `turnstile.render` interception, the enterprise
 task types, the variant heuristic — is family core. It is here so that a
 route which starts rendering one of those challenges is met with tools that

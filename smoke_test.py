@@ -3651,6 +3651,11 @@ class _ShapeSession:
         status, body_, self.last_headers = self.posts.pop(0)
         return status, body_
 
+    url = ""
+
+    def content(self):
+        return ""
+
     def evaluate(self, js, arg=None):
         return None
 
@@ -3744,7 +3749,7 @@ def check_a_solved_shape_captcha_reopens_the_search():
                   [t for _, t in session.posted], ["tok-start", "tok-after"])
             check("%s: ...and the page's client parameters"
                   % name, all("aid=841120" in u and "app_name=ccl" in u
-                              for u, _ in session.posted), session.posted)
+                              for u, _ in session.posted), str(session.posted))
 
             # The solve fails: the page ends blocked, not empty.
             failed_calls, failing = _fake_solver(engine, solved=False)

@@ -37,7 +37,7 @@ backstop, not a review.
 
 ## Reporting a site change
 
-This repo reads TikTok's EU Ad Library from `library.tiktok.com`, which is served to a bare datacentre address with no key and no account — but only through a browser, because one header gates it.
+This repo reads TikTok's EU Ad Library from `library.tiktok.com`, which is served without an account — but only through a browser, because one header gates it, and since 2026-11-23 only after its search's 3D shape captcha is solved (a 2Captcha key; measured 2026-12-02).
 
 The parser reads one structured source and never the rendered DOM:
 

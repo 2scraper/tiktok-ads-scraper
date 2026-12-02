@@ -1,72 +1,436 @@
-# TEMPORARY (feature branch only): measurement and per-engine live checks
-# for the 3D captcha solver. Replaced by the permanent canary before review.
+# GitHub registers a workflow when a push to the default branch touches its
+# file. The first push of this repo registered only tests.yml, so this one
+# exists to register the rest (2026-09-23).
+# Real runs against tiktok.com. tests.yml (deliberately) never touches the
+# site, a credential or a paid product; everything that does is here.
+#
+# WHY THE ADS JOB NOW NEEDS TWOCAPTCHA_KEY
+# ----------------------------------------
+# Until 2026-11-23 TikTok's EU Ad Library answered a bare datacentre
+# address with no key, no proxy and no account, and this job ran with no
+# credential at all. Since then every search is answered with TikTok's 3D
+# shape captcha ("Select 2 objects that are the same shape"): HTTP 200, an
+# empty body and a `bdturing-verify` header — measured 2026-12-02 from a
+# GitHub runner and a Hetzner server, headless or headful, and through a
+# Scraping Browser profile. The scraper solves it with 2Captcha's
+# CoordinatesTask, so this job passes the key and caps every run at three
+# paid solves (--max-solves 3; about $0.0012 each, 2026-12-02). Without the
+# secret the job fails and names it: a skipped canary is not a tested
+# success.
+#
+# Any exit other than 0 (blocked 3, nothing obtained 5, partial 6 —
+# including a listing the site cut short) and any region short of a full
+# page is red: there is no skip and no notice path.
 name: canary
 
 on:
   schedule:
     - cron: "39 6 * * 1"
   workflow_dispatch:
-    inputs:
-      job:
-        description: measure | engine
-        default: measure
-      engine:
-        description: playwright | selenium | puppeteer
-        default: playwright
-      args:
-        description: extra scraper args
-        default: "--region DE --pages 2 --max-solves 3"
 
 permissions:
   contents: read
 
 jobs:
-  measure:
-    if: github.event_name == 'workflow_dispatch' && inputs.job == 'measure'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  ads:
+    name: a real multi-region ad scrape, solving the shape captcha (TWOCAPTCHA_KEY)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAVE_KEY: ${{ secrets.TWOCAPTCHA_KEY != '' }}
     steps:
+      - name: Fail — no TWOCAPTCHA_KEY secret configured
+        if: env.HAVE_KEY != 'true'
+        run: |
+          echo "::error::Missing secret TWOCAPTCHA_KEY — every Ad Library search is answered with a 3D shape captcha (since 2026-11-23), so this job cannot obtain ads without solving it and has tested nothing."
+          echo "Set it with:  gh secret set TWOCAPTCHA_KEY --repo 2scraper/tiktok-ads-scraper"
+          exit 1
+
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: |
+
+      - name: Install the core and the Playwright engine
+        run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-playwright.txt
-          python -m playwright install --with-deps chromium
-      - name: Measure the scraper's own request after a solve
+
+      - name: Install the browser
+        run: python -m playwright install --with-deps chromium
+
+      # THREE regions rather than one, and two of them chosen to exercise
+      # the thing this repo got wrong before `row_key` existed: an EU ad
+      # buy commonly runs in several member states at once, so DE and FR
+      # share most of a page while GB — outside the EU — shares almost
+      # none. A single-region canary would never see that.
+      #
+      # Two cursor pages, because with one page the CURSOR is never
+      # exercised and `offset` being a decoy would go unnoticed — which is
+      # why a multi-page feature needs a multi-page check.
+      - name: Scrape three regions, two cursor pages each
+        id: run
         env:
           TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
-          MAX_SOLVES: "3"
-        run: python tools/measure_after_solve.py
+        run: |
+          set +e   # GitHub runs `run:` under `bash -e`, and a non-zero exit
+                   # would abort the step BEFORE the echo below.
+          # --dump-html keeps the exact payloads, so a red run can be
+          # diagnosed from the artifact (a short page under a huge `total`,
+          # or an ad with no creative) rather than guessed at.
+          # The log is kept (and uploaded) so a run that wrote nothing still
+          # says why; PIPESTATUS is the scraper's exit code, not tee's.
+          python playwright_scraper.py --region DE,FR,GB --pages 2 \
+            --delay 0.3 --format both --out canary_ads --dump-html \
+            --max-solves 3 2>&1 | tee canary_run.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
-  engine:
-    if: github.event_name == 'workflow_dispatch' && inputs.job == 'engine'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-${{ inputs.engine }}.txt
-      - if: inputs.engine == 'playwright'
-        run: python -m playwright install --with-deps chromium
-      - name: Live run (${{ inputs.engine }})
+      - name: Assert what the run actually produced
+        run: |
+          python - <<'PY'
+          import glob, json, os, re, sys
+
+          rc = int("${{ steps.run.outputs.exit_code }}")
+
+          # A run that obtains nothing writes no output and no sidecar, so
+          # the previous good file is never replaced with an empty one. Say
+          # that, with the scraper's own reason, instead of a traceback on
+          # the missing file (2026-11-23 and 2026-11-30 failed that way).
+          if not os.path.exists("canary_ads.meta.json"):
+              meaning = {1: "crash", 2: "bad usage", 3: "blocked",
+                         4: "nothing matched", 5: "nothing obtained",
+                         6: "partial"}.get(rc, "unexpected")
+              print(f"::error::canary FAILED: exit {rc} ({meaning}); the "
+                    f"run wrote no output, so there is nothing to assert")
+              if os.path.exists("canary_run.log"):
+                  for line in open("canary_run.log", errors="replace"):
+                      if "why each region stopped" in line:
+                          print("  - " + line.strip())
+              dumped = {p: os.path.getsize(p) for p in
+                        sorted(glob.glob("canary_ads_ads_*_p*.json"))}
+              if dumped and not any(dumped.values()):
+                  print("  - every dumped search response is EMPTY (HTTP "
+                        "200, 0 bytes): the Ad Library answered this "
+                        "runner with an empty body, which the scraper "
+                        "counts as blocked")
+              if os.path.exists("canary_run.log"):
+                  for line in open("canary_run.log", errors="replace"):
+                      if "shape captcha" in line.lower():
+                          print("  - " + line.strip())
+              sys.exit(1)
+
+          meta = json.load(open("canary_ads.meta.json"))
+          rows = json.load(open("canary_ads.json"))
+          fail = []
+
+          # Exit 3 here means the shape captcha was not solved within
+          # --max-solves 3; exit 5 means the content was not obtained.
+          if rc != 0:
+              fail.append(f"exit {rc}")
+          if meta["status"] != "complete":
+              fail.append(f"status {meta['status']!r}, expected 'complete'")
+
+          # Six cursor pages at twelve ads each, minus whatever overlapped.
+          if not 40 <= len(rows) <= 72:
+              fail.append(f"{len(rows)} rows — six cursor pages of twelve "
+                          f"should land between 40 and 72 after dedupe")
+
+          # Per region, the floor is the endpoint's own page contract,
+          # not a volume: page 1 is a full page of twelve distinct ads,
+          # and page 2 adds at least one ad page 1 did not have (adjacent
+          # pages of this live feed overlap by up to a few ads). Measured
+          # 2026-09-23..10-15: every green run held 21-24 ads per region
+          # from two pages; the one region below that (FR, 2 ads,
+          # 2026-10-13) was a page cut short, which the scraper itself now
+          # reports as `short_page`, exit 6. A region collapsing is also
+          # the bug row_key exists to prevent.
+          per_region = meta.get("ads_per_region") or {}
+          for region in ("DE", "FR", "GB"):
+              p1 = sum(1 for r in rows
+                       if r.get("region") == region and r.get("page") == 1)
+              p2 = sum(1 for r in rows
+                       if r.get("region") == region and r.get("page") == 2)
+              if p1 != meta.get("ads_per_page", 12) or p2 < 1:
+                  fail.append(f"{region}: page 1 gave {p1} ads and page 2 "
+                              f"{p2} new — a full page then at least one "
+                              f"new ad was expected "
+                              f"(region total {per_region.get(region)})")
+          if meta.get("short_pages"):
+              fail.append(f"the site cut a listing short: "
+                          f"{meta['short_pages']}")
+
+          # Independent of the scraper's own verdict: every dumped page
+          # must carry a full page, unless it brings the region up to the
+          # response's stated total. A short page the scraper did not flag
+          # is a defect in its run status.
+          served = {}
+          for path in sorted(glob.glob("canary_ads_ads_*_p*.json")):
+              m = re.search(r"_ads_([A-Z]{2})_p(\d+)\.json$", path)
+              page = json.load(open(path))
+              if not m or not isinstance(page, dict):
+                  continue
+              region, n = m.group(1), int(m.group(2))
+              got = len(page.get("data") or [])
+              before = served.get(region, 0)
+              served[region] = before + got
+              total = page.get("total")
+              if (0 < got < meta.get("ads_per_page", 12)
+                      and isinstance(total, int)
+                      and total > before + got
+                      and not any(s.get("region") == region
+                                  and s.get("page") == n
+                                  for s in meta.get("short_pages") or [])):
+                  fail.append(f"{region} page {n} served {got} under a "
+                              f"total of {total} and the run did not "
+                              f"record it in short_pages")
+          if not served:
+              fail.append("no page payloads were dumped")
+
+          # row_key must be unique while ad ids need not be.
+          keys = [r.get("row_key") for r in rows]
+          if len(set(keys)) != len(keys):
+              fail.append("row_key is not unique")
+          if any(not r.get("row_key") for r in rows):
+              fail.append("some rows have no row_key")
+
+          # The cursor really advanced: page 2 rows must exist.
+          if not any(r.get("page") == 2 for r in rows):
+              fail.append("no page-2 rows — the cursor did not advance, "
+                          "which is what `offset` being a decoy looks like")
+
+          # The sidecar must keep saying how small a sample this is.
+          totals = meta.get("site_total_per_region") or {}
+          if not totals or any(not v for v in totals.values()):
+              fail.append("the sidecar stopped recording the site's own "
+                          "totals, which is what makes 'complete' honest")
+
+          # Columns that must be on every row.
+          for column in ("sku", "ad_id", "region", "first_shown_at",
+                         "last_shown_at"):
+              missing = [r["sku"] for r in rows if r.get(column) is None]
+              if missing:
+                  fail.append(f"{column} is null on {len(missing)} row(s)")
+
+          # `creative_type` is derived from the creatives a record carries,
+          # and some records carry none: on 2026-10-15 four of 71 had
+          # `videos: []` and `image_urls: []` in the payload itself, and
+          # null is the honest value for them. So it is tested against
+          # the dumped record: null exactly when the record has neither.
+          raw = {}
+          for path in glob.glob("canary_ads_ads_*_p*.json"):
+              m = re.search(r"_ads_([A-Z]{2})_p\d+\.json$", path)
+              page = json.load(open(path))
+              if m and isinstance(page, dict):
+                  for ad in page.get("data") or []:
+                      if isinstance(ad, dict) and ad.get("id"):
+                          raw[(m.group(1), str(ad["id"]))] = ad
+          for r in rows:
+              ad = raw.get((r.get("region"), str(r.get("ad_id"))))
+              if ad is None:
+                  continue
+              carries = bool([v for v in ad.get("videos") or []
+                              if isinstance(v, dict) and v.get("video_url")]
+                             or [u for u in ad.get("image_urls") or [] if u])
+              if carries != (r.get("creative_type") is not None):
+                  fail.append(f"{r['sku']}: creative_type "
+                              f"{r.get('creative_type')!r} while the record "
+                              f"{'carries' if carries else 'has no'} "
+                              f"creative")
+
+          # Dates in this century. TikTok publishes milliseconds; read as
+          # seconds they land in the year 58,700.
+          bad_dates = [r["sku"] for r in rows
+                       if not str(r.get("first_shown_at", "")).startswith("20")]
+          if bad_dates:
+              fail.append(f"{len(bad_dates)} row(s) have an implausible "
+                          f"first_shown_at — milliseconds read as seconds?")
+
+          # Every paid solve is held to the run's cap.
+          spent = meta.get("solves_spent")
+          if spent is None or spent > 3:
+              fail.append(f"solves_spent {spent!r}: the run must record "
+                          f"its paid solves and stay within --max-solves 3")
+
+          if fail:
+              print("::error::canary FAILED")
+              for line in fail:
+                  print(f"  - {line}")
+              sys.exit(1)
+          shared = len(rows) - len({r["ad_id"] for r in rows})
+          print(f"canary OK: {len(rows)} ads across {len(per_region)} "
+                f"regions ({per_region}), {shared} ad(s) running in more "
+                f"than one region, status {meta['status']}, "
+                f"{spent} paid captcha solve(s)")
+          PY
+
+      # The keyword must FILTER. Audit 2026-09-29: with the wrong
+      # query_type the library ignored the keyword and answered the whole
+      # region, and every run still looked healthy. A positive and a
+      # negative control, compared with each other rather than against a
+      # fixed number, since the totals are a live count.
+      - name: A keyword filters, and a nonsense word matches nothing
         env:
           TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
         run: |
           set +e
-          python ${{ inputs.engine }}_scraper.py ${{ inputs.args }} --format json --out live --dump-html
-          echo "exit=$?"
-          python - <<'PY'
-          import glob, json, os
-          if os.path.exists("live.meta.json"):
-              m = json.load(open("live.meta.json"))
-              print({k: m.get(k) for k in ("status", "stop_reason", "products", "pages_completed", "pages_failed", "ads_per_region", "solves_spent", "why_each_region_stopped", "site_total_per_region")})
-          for p in sorted(glob.glob("live_ads_*_p*.json")):
-              d = json.load(open(p)) if os.path.getsize(p) else None
-              print(p, os.path.getsize(p), (len(d.get("data") or []), d.get("total"), d.get("has_more")) if isinstance(d, dict) else d)
+          python playwright_scraper.py --region DE --pages 1 --query nike \
+            --out canary_kw --max-solves 3
+          kw=$?
+          python playwright_scraper.py --region DE --pages 1 \
+            --query zzqxjvwkplmq --out canary_none --max-solves 3
+          none=$?
+          set -e
+          python - "$kw" "$none" <<'PY'
+          import json, sys
+          kw, none = int(sys.argv[1]), int(sys.argv[2])
+          fail = []
+          region = json.load(open("canary_ads.meta.json"))
+          whole = (region.get("site_total_per_region") or {}).get("DE")
+          if kw != 0:
+              fail.append(f"keyword run exit {kw}")
+          else:
+              meta = json.load(open("canary_kw.meta.json"))
+              got = (meta.get("site_total_per_region") or {}).get("DE")
+              if meta.get("query_type") != "1":
+                  fail.append(f"query_type {meta.get('query_type')!r}")
+              if not got or not whole or got >= whole / 100:
+                  fail.append(f"'nike' matched {got} of the region's "
+                              f"{whole} — the keyword is not filtering")
+          if none != 4:
+              fail.append(f"a nonsense keyword exited {none}, expected 4 "
+                          f"(the site's own 'nothing matched')")
+          if fail:
+              print("::error::keyword control FAILED")
+              for line in fail:
+                  print(f"  - {line}")
+              sys.exit(1)
+          print("keyword control OK")
           PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: canary-ads
+          path: |
+            canary_ads.json
+            canary_ads.csv
+            canary_ads.meta.json
+            canary_ads_ads_*.json
+            canary_kw.meta.json
+            canary_run.log
+          retention-days: 7
+
+  # No Scraper API job, deliberately: this repo has no Scraper API path at
+  # all. That service fetches a URL and hands back what the site returned,
+  # and the Ad Library's search is a POST gated by a header only its own
+  # page JavaScript mints. A service that renders a URL cannot produce one
+  # for a request it is not making.
+
+  # The same scrape through a 2Captcha Scraping Browser profile, beside the
+  # ads job above rather than instead of it: the exit is a different
+  # network, and it met the same 3D shape captcha on 2026-12-02, so this job
+  # passes TWOCAPTCHA_KEY too. The secret is the variable the code reads
+  # (TIKTOK_CDP_ENDPOINT, an EU country such as country-de); without it the
+  # job fails and names it, since a skipped check is not a tested success.
+  ads-cdp:
+    name: the same scrape through a Scraping Browser profile (TIKTOK_CDP_ENDPOINT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HAVE_CDP: ${{ secrets.TIKTOK_CDP_ENDPOINT != '' }}
+      HAVE_KEY: ${{ secrets.TWOCAPTCHA_KEY != '' }}
+    steps:
+      - name: Fail — no TIKTOK_CDP_ENDPOINT secret configured
+        if: env.HAVE_CDP != 'true'
+        run: |
+          echo "::error::Missing secret TIKTOK_CDP_ENDPOINT — this job cannot reach the Ad Library from a non-datacentre exit and has tested nothing."
+          echo "Set it with:  gh secret set TIKTOK_CDP_ENDPOINT --repo 2scraper/tiktok-ads-scraper"
+          exit 1
+
+      - name: Fail — no TWOCAPTCHA_KEY secret configured
+        if: env.HAVE_KEY != 'true'
+        run: |
+          echo "::error::Missing secret TWOCAPTCHA_KEY — the Ad Library answers its search with a 3D shape captcha through the Scraping Browser too (2026-12-02)."
+          exit 1
+
+      - uses: actions/checkout@v4
+        if: env.HAVE_CDP == 'true'
+      - uses: actions/setup-python@v5
+        if: env.HAVE_CDP == 'true'
+        with:
+          python-version: "3.13"
+
+      - name: Install the core and the Playwright engine
+        if: env.HAVE_CDP == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-playwright.txt
+
+      # The browser is remote, so no local Chromium is installed. One page
+      # per region: a profile allows one live connection, and the cursor is
+      # the ads job's to exercise.
+      - name: Scrape three regions through the Scraping Browser
+        if: env.HAVE_CDP == 'true'
+        id: run
+        env:
+          TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
+          TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
+        run: |
+          set +e
+          python playwright_scraper.py --region DE,FR,GB --pages 1 \
+            --delay 0.3 --format json --out canary_cdp --dump-html \
+            --max-solves 3 2>&1 | tee canary_cdp_run.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Require ads from every region
+        if: env.HAVE_CDP == 'true'
+        run: |
+          python - <<'PY'
+          import glob, json, os, sys
+          rc = int("${{ steps.run.outputs.exit_code }}")
+          if not os.path.exists("canary_cdp.meta.json"):
+              print(f"::error::exit {rc}: the run wrote no output")
+              for line in open("canary_cdp_run.log", errors="replace"):
+                  if "why each region stopped" in line:
+                      print("  - " + line.strip())
+              dumped = {p: os.path.getsize(p)
+                        for p in glob.glob("canary_cdp_ads_*_p*.json")}
+              if dumped and not any(dumped.values()):
+                  print("  - every search response is EMPTY (HTTP 200, 0 "
+                        "bytes), through the Scraping Browser too")
+              for line in open("canary_cdp_run.log", errors="replace"):
+                  if "shape captcha" in line.lower():
+                      print("  - " + line.strip())
+              sys.exit(1)
+          meta = json.load(open("canary_cdp.meta.json"))
+          rows = json.load(open("canary_cdp.json"))
+          fail = []
+          if rc != 0:
+              fail.append(f"exit {rc}")
+          if meta.get("status") != "complete":
+              fail.append(f"status {meta.get('status')!r}")
+          for region in ("DE", "FR", "GB"):
+              got = sum(1 for r in rows if r.get("region") == region)
+              if got < 1:
+                  fail.append(f"{region}: no ads")
+          if fail:
+              print("::error::Scraping Browser canary FAILED")
+              for line in fail:
+                  print(f"  - {line}")
+              sys.exit(1)
+          print(f"Scraping Browser canary OK: {len(rows)} ads, "
+                f"status {meta['status']}")
+          PY
+
+      # Not the run log: it is written by tee, past GitHub's masking, and the
+      # scraper's own redaction hides the endpoint's password but not its
+      # login (seen 2026-12-02 on a connect failure).
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAVE_CDP == 'true'
+        with:
+          name: canary-ads-cdp
+          path: |
+            canary_cdp.json
+            canary_cdp.meta.json
+            canary_cdp_ads_*.json
+          retention-days: 7
