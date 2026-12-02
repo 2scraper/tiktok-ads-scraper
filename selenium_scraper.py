@@ -139,7 +139,10 @@ def _mask_credentials(text: Any) -> str:
     out = str(text)
     out = re.sub(r"(?i)\b((?:client)?key|token|api[_-]?key|password)=[^&\s\"']+",
                  r"\1=***", out)
-    out = re.sub(r"(wss?://)([^:/@\s]+):([^@\s]+)@", r"\1\2:***@", out)
+    # The login too, not only the password: a Scraping Browser login is
+    # the account and profile id, and a connect failure printed it in
+    # full (2026-12-02).
+    out = re.sub(r"(wss?://)([^:/@\s]+):([^@\s]+)@", r"\1***:***@", out)
     return out
 
 

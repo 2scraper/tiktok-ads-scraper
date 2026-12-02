@@ -10,6 +10,10 @@ a default changes in one, the note leads with it.
 
 ### Fixed
 
+- **A Scraping Browser that refuses the connection no longer ends the run as a crash, and its login is no longer printed.**
+  > Behaviour change: a run whose browser cannot start — a remote profile answering `profile_locked` or a 500 on the connection — now exits **5** (`stop_reason: browser_start_failed`, nothing written) instead of **1** (uncaught exception), in the Playwright and pyppeteer engines.
+
+  Seen 2026-12-02 in the canary: the profile was still held by a previous connection, and the traceback printed the endpoint with its password masked but its login — the account and profile id — in full. Every engine's credential masker now hides the login as well.
 - **A run that cannot mint the `x-ccl-str` token no longer ends as a crash.**
   > Behaviour change: such a run now exits **5** (no ads obtained), instead of **1** (uncaught exception). If the token fails again later in the run, after ads were gathered, it exits **6** with those ads written.
 
