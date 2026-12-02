@@ -34,7 +34,6 @@ permissions:
 jobs:
   ads:
     name: a real multi-region ad scrape, solving the shape captcha (TWOCAPTCHA_KEY)
-    if: github.event_name == 'schedule'   # TEMPORARY: CDP-only check
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
