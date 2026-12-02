@@ -149,15 +149,25 @@ def main():
             print(f"measure {label}: " + json.dumps({k: v for k, v in out.items() if k != "_sid"}))
             return out
 
-        a = post("A old shape (context.request)", P.search_url("DE", s, e, 1), P.search_body(""))
-        if a.get("_sid"):
-            post("A2 old shape page 2 (search_id cursor)", P.search_url("DE", s, e, 1), P.search_body("", a["_sid"]))
-        post("A3 old shape keyword nike", P.search_url("DE", s, e, 1), P.search_body("nike"))
-        post("B page's exact URL+body", page_url, json.loads(page_post))
+        old_url = P.search_url("DE", s, e, 1)
+        pb = json.loads(page_post)
+        b = post("B page URL+body", page_url, pb)
+        post("B again (same token reused)", page_url, pb)
+        if b.get("_sid"):
+            post("B2 page URL + page body with search_id (page 2)", page_url, dict(pb, search_id=b["_sid"]))
+        post("D page URL + old body", page_url, P.search_body(""))
+        post("E old URL + page body", old_url, pb)
+        post("F page URL + page body, query nike type 1", page_url, dict(pb, query="nike", query_type="1"))
+        from urllib.parse import urlsplit, parse_qsl, urlencode
+        q = dict(parse_qsl(urlsplit(page_url).query))
+        print("measure: page URL params:", sorted(q))
+        minimal = "https://library.tiktok.com/api/v1/search?" + urlencode({k: q[k] for k in ("region", "type", "start_time", "end_time") if k in q})
+        post("G minimal params (page times) + page body", minimal, pb)
+        post("H minimal params + aid/app_name + page body", minimal + "&aid=" + q.get("aid", "") + "&app_name=" + q.get("app_name", ""), pb)
         r = page.evaluate("""async (spec) => { const res = await fetch(spec.url, {method:'POST', headers: spec.h, body: spec.b, credentials:'include'});
-              const t = await res.text(); return {status: res.status, len: t.length, gate: res.headers.get('bdturing-verify') ? 'yes' : '', head: t.slice(0, 80)}; }""",
-                          {"url": P.search_url("DE", s, e, 1), "h": hdr, "b": json.dumps(P.search_body(""))})
-        print("measure C old shape (in-page fetch): " + json.dumps(r))
+              const t = await res.text(); return {status: res.status, len: t.length, gate: res.headers.get('bdturing-verify') ? 'yes' : '', head: t.slice(0, 60)}; }""",
+                          {"url": page_url, "h": hdr, "b": page_post})
+        print("measure I page URL+body (in-page fetch): " + json.dumps(r))
         browser.close()
     return 0
 
