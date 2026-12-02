@@ -134,7 +134,10 @@ def _mask_credentials(text: Any) -> str:
     out = str(text)
     out = re.sub(r"(?i)\b((?:client)?key|token|api[_-]?key|password)=[^&\s\"']+",
                  r"\1=***", out)
-    out = re.sub(r"(wss?://)([^:/@\s]+):([^@\s]+)@", r"\1\2:***@", out)
+    # The login too, not only the password: a Scraping Browser login is
+    # the account and profile id, and a connect failure printed it in
+    # full (2026-12-02).
+    out = re.sub(r"(wss?://)([^:/@\s]+):([^@\s]+)@", r"\1***:***@", out)
     return out
 
 
@@ -1221,24 +1224,37 @@ def scrape(args) -> int:
     rows: List[Any] = []
     meta: Dict[str, Any] = {}
     with _driver_context() as pw:
-        session_box = {"session": _open_session(pw, args, pool),
-                       "prime_url": prime_url}
         try:
+            session_box = {"session": _open_session(pw, args, pool),
+                           "prime_url": prime_url}
+        except PWError as exc:
+            # A browser that never started, or a remote one that refused
+            # the connection (`profile_locked`, a 500 on the upgrade), is the
+            # content not obtained (exit 5). It ended the run as an uncaught
+            # exception (exit 1), printing the endpoint (2026-12-02).
+            logger.error("%s", _mask_credentials(exc))
+            session_box = None
+            meta = {"stop_reason": "browser_start_failed",
+                    "pages_completed": 0,
+                    "pages_failed": list(range(1, len(regions) + 1)),
+                    "regions_requested": regions}
+        if session_box is not None:
             try:
-                _prime_session(session_box["session"], args, prime_url)
-            except _TransportError as exc:
-                # No token means no page of the library can be asked for:
-                # the content was not obtained (exit 5). It used to end the
-                # run as an uncaught exception (exit 1).
-                logger.error("%s", exc)
-                meta = {"stop_reason": "token_not_minted",
-                        "pages_completed": 0,
-                        "pages_failed": list(range(1, len(regions) + 1)),
-                        "regions_requested": regions}
-            else:
-                rows, meta = _RUNNERS[args.mode](session_box, pw, args, pool)
-        finally:
-            session_box["session"].close()
+                try:
+                    _prime_session(session_box["session"], args, prime_url)
+                except _TransportError as exc:
+                    # No token means no page of the library can be asked for:
+                    # the content was not obtained (exit 5). It used to end the
+                    # run as an uncaught exception (exit 1).
+                    logger.error("%s", exc)
+                    meta = {"stop_reason": "token_not_minted",
+                            "pages_completed": 0,
+                            "pages_failed": list(range(1, len(regions) + 1)),
+                            "regions_requested": regions}
+                else:
+                    rows, meta = _RUNNERS[args.mode](session_box, pw, args, pool)
+            finally:
+                session_box["session"].close()
 
     extra = {k: v for k, v in meta.items()
              if k not in ("stop_reason", "pages_completed", "pages_failed",

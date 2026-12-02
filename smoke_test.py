@@ -1758,6 +1758,12 @@ def check_credentials_never_reach_a_log():
               "supersecret" not in masked, masked)
         check("%s keeps the host and port, which are the useful half" % module,
               "h1:9222" in masked and "h2:9222" in masked, masked)
+        # The login is the account and the profile id: on 2026-12-02 a
+        # connect failure printed it with only the password masked.
+        masked = engine._mask_credentials(
+            "ws://acct42-country-de-pid-p99" + ":" + "pw@cb.example:9222/ 500")
+        check("%s masks the LOGIN as well as the password" % module,
+              "acct42" not in masked and "p99" not in masked, masked)
     from proxy_pool import mask
     masked = mask("http://user:secret@exit.example.com:2334")
     check("proxy_pool.mask hides the password", "secret" not in masked)
@@ -2216,6 +2222,47 @@ def check_ci_greps_for_a_sentinel_this_suite_can_actually_emit():
     check("the engine-smoke step also asserts the suite ran to completion",
           "checks passed" in text,
           "nothing in tests.yml checks for the suite's summary line")
+
+
+def check_a_browser_that_cannot_start_is_exit_5():
+    """A remote browser that refuses the connection is the content not
+    obtained (exit 5), not a crash. Seen 2026-12-02: `profile_locked` from a
+    Scraping Browser profile still held by a previous run ended the run as an
+    uncaught exception (exit 1). Selenium refuses a credentialled
+    --cdp-endpoint before connecting, so it is not in this check."""
+    errors = {"playwright_scraper": "PWError",
+              "puppeteer_scraper": "RemoteBrowserError"}
+    for name, cls in errors.items():
+        engine = _import_engine(name)
+        if engine is None:
+            skip(name, "engine library absent")
+            continue
+        err = getattr(engine, cls)
+
+        def refuse(pw, args, pool, err=err):
+            raise err("could not connect to --cdp-endpoint: 500 profile_locked")
+
+        saved = (engine._driver_context, engine._open_session)
+        engine._driver_context = _NullContext
+        engine._open_session = refuse
+        crashed, rc, written = None, None, False
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                args = _fault_args(engine, region="DE,FR",
+                                   out=os.path.join(tmp, "o"))
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    try:
+                        rc = engine.scrape(args)
+                    except Exception as exc:           # noqa: BLE001
+                        crashed = exc
+                written = os.path.exists(os.path.join(tmp, "o.json"))
+        finally:
+            engine._driver_context, engine._open_session = saved
+        check("%s: a refused remote browser is not a crash" % name,
+              crashed is None, "%s: %s" % (type(crashed).__name__, crashed))
+        equal("%s: ...it exits 5" % name, rc, output_writer.EXIT_FETCH_FAILED)
+        check("%s: ...and writes no rows" % name, not written)
 
 
 def check_a_token_that_cannot_be_minted_is_a_transport_failure():
