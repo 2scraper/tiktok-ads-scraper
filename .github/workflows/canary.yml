@@ -39,3 +39,34 @@ jobs:
           TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
           MAX_SOLVES: "3"
         run: python tools/measure_after_solve.py
+
+  engine:
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-${{ inputs.engine }}.txt
+      - if: inputs.engine == 'playwright'
+        run: python -m playwright install --with-deps chromium
+      - name: Live run (${{ inputs.engine }})
+        env:
+          TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
+        run: |
+          set +e
+          python ${{ inputs.engine }}_scraper.py ${{ inputs.args }} --format json --out live --dump-html
+          echo "exit=$?"
+          python - <<'PY'
+          import glob, json, os
+          if os.path.exists("live.meta.json"):
+              m = json.load(open("live.meta.json"))
+              print({k: m.get(k) for k in ("status", "stop_reason", "products", "pages_completed", "pages_failed", "ads_per_region", "solves_spent", "why_each_region_stopped", "site_total_per_region")})
+          for p in sorted(glob.glob("live_ads_*_p*.json")):
+              d = json.load(open(p)) if os.path.getsize(p) else None
+              print(p, os.path.getsize(p), (len(d.get("data") or []), d.get("total"), d.get("has_more")) if isinstance(d, dict) else d)
+          PY

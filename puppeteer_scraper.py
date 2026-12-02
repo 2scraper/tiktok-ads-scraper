@@ -71,7 +71,8 @@ from pyppeteer.errors import TimeoutError as PPTimeout
 from captcha_solver import (detect_recaptcha_v3, detect_recaptcha_in_page,
                             reconcile_detections, solve_recaptcha,
                             CaptchaUnsolvable, INJECT_TOKEN_JS,
-                            RECAPTCHA_DISCOVERY_JS)
+                            RECAPTCHA_DISCOVERY_JS, SHAPE_ABSENT,
+                            SHAPE_SOLVED, solve_shape_captcha)
 from output_writer import (COMPLETE_STOP_REASONS, Advertisement,
                            dedupe_by_key, finish_run,
                            utc_now, EXIT_API_ERROR, EXIT_NO_PRODUCTS,
@@ -82,10 +83,10 @@ from http_transport import HttpSession, TransportError
 import product_parser as parser
 from product_parser import (ADS_PER_PAGE, NotAnAdsQuery, STATE_CONTENT,
                             STATE_EMPTY_SUCCESS, STATE_NO_ADS,
-                            STATE_TOKEN_REJECTED, STATE_UNKNOWN,
-                            TOKEN_HEADER, detect_page_state,
-                            normalise_region, parse_search, search_body,
-                            search_url)
+                            STATE_SHAPE_CAPTCHA, STATE_TOKEN_REJECTED,
+                            STATE_UNKNOWN, TOKEN_HEADER, detect_page_state,
+                            library_url, normalise_region, parse_search,
+                            search_body, search_url)
 from tiktok_payload import PayloadError
 from proxy_pool import (from_args as proxy_pool_from_args, to_playwright, mask,
                         ROTATE_MODES, ProxyError, ProxyPool)
@@ -315,7 +316,12 @@ async (spec) => {
                 credentials: 'include'};
   if (spec.body) { init.body = spec.body; }
   const response = await fetch(spec.url, init);
-  return {status: response.status, text: await response.text()};
+  // The captcha is announced in a HEADER on an empty 200; both names are
+  // CORS-exposed, and this request is same-origin anyway.
+  return {status: response.status, text: await response.text(),
+          headers: {'bdturing-verify': response.headers.get('bdturing-verify'),
+                    'x-vc-bdturing-parameters':
+                      response.headers.get('x-vc-bdturing-parameters')}};
 }
 """
 
@@ -364,9 +370,12 @@ class _BrowserSession:
 
     def post_json(self, url: str, headers: Dict[str, str],
                   body: Dict[str, Any]) -> Tuple[Optional[int], Any]:
+        self.last_headers = {}
         result = self._fetch(url, "POST", headers,
                              json.dumps(body)) or {}
         status, text = result.get("status"), result.get("text")
+        self.last_headers = {k: v for k, v in
+                             (result.get("headers") or {}).items() if v}
         try:
             return status, json.loads(text) if text else None
         except (TypeError, ValueError):
@@ -412,28 +421,72 @@ class _BrowserSession:
         except Exception:
             return self._url
 
-    def capture_search_token(self, path_fragment: str, header: str):
-        """pyppeteer's dialect of the same operation."""
-        found = {}
+    def open_search(self, url: str, path_fragment: str,
+                    header: str) -> Dict[str, Any]:
+        """pyppeteer's dialect of the same operation: open the library with
+        a search in its address and report the page's own search.
+
+        Returns {"nav_status", "token", "request", "status", "headers"}, a
+        key absent when that part never happened.
+        """
+        seen: Dict[str, Any] = {}
 
         def on_request(request):
-            if path_fragment in request.url and not found:
+            if path_fragment in request.url and "token" not in seen:
                 value = (request.headers or {}).get(header)
                 if value:
-                    found["token"] = value
+                    seen["token"] = value
+                    seen["request"] = {"url": request.url,
+                                       "body": getattr(request, "postData",
+                                                       None)}
+
+        def on_response(response):
+            if path_fragment in response.url and "status" not in seen:
+                seen["status"] = response.status
+                seen["headers"] = dict(response.headers or {})
 
         self.page.on("request", on_request)
+        self.page.on("response", on_response)
         try:
-            self._click_search()
-            deadline = time.time() + 20
-            while time.time() < deadline and "token" not in found:
-                self.loop.run(asyncio.sleep(0.5))
-        finally:
             try:
-                self.page.remove_listener("request", on_request)
-            except Exception:                              # noqa: BLE001
-                pass
-        return found.get("token")
+                seen["nav_status"] = self.goto(url)
+            except Exception as exc:                       # noqa: BLE001
+                if _proxy_failure(exc):
+                    raise
+                logger.warning("Could not open %s (%s)", url,
+                               _mask_credentials(exc))
+            self._wait_until(lambda: "status" in seen, 25)
+            if "token" not in seen:
+                # The page did not search by itself: press its Search.
+                page_flow.wait_for_count(
+                    self.count_selector, page_flow.ready_selector(),
+                    page_flow.min_matches(),
+                    timeout_ms=page_flow.content_timeout_ms())
+                self._click_search()
+                self._wait_until(lambda: "status" in seen, 20)
+        finally:
+            for event, handler in (("request", on_request),
+                                   ("response", on_response)):
+                try:
+                    self.page.remove_listener(event, handler)
+                except Exception:                          # noqa: BLE001
+                    pass
+        return seen
+
+    def _wait_until(self, done, seconds: float) -> None:
+        deadline = time.time() + seconds
+        while time.time() < deadline and not done():
+            try:
+                self.loop.run(asyncio.sleep(0.5))
+            except Exception as exc:                       # noqa: BLE001
+                raise _TransportError(_mask_credentials(exc)) from exc
+
+    def click_at(self, x: float, y: float) -> None:
+        """A real mouse click at viewport coordinates."""
+        try:
+            self.loop.run(self.page.mouse.click(x, y), timeout=30)
+        except Exception as exc:                           # noqa: BLE001
+            raise _TransportError(_mask_credentials(exc)) from exc
 
     def _click_search(self):
         try:
@@ -481,6 +534,15 @@ class _BrowserSession:
 
 class _TransportError(RuntimeError):
     """A transport-level failure, already masked."""
+
+
+class _CaptchaBlocked(_TransportError):
+    """TikTok's shape captcha stands in the way and was not solved.
+
+    A subclass, so every caller that already survives a failed mint
+    survives this too; the ones that can say "blocked" (exit 3) rather than
+    "not obtained" (exit 5) catch it first.
+    """
 
 
 class RemoteBrowserError(RuntimeError):
@@ -715,48 +777,68 @@ def _open_session(pw, args, pool: Optional[ProxyPool]):
 # ---------------------------------------------------------------------------
 
 
-def _prime_session(session, args, url: str) -> Optional[int]:
+def _prime_session(session, args, url: str,
+                   budget: Optional[SolveBudget] = None) -> Optional[int]:
     """Open the Ad Library, let it search once, and keep its token.
 
     This is the whole reason a browser is here. The app attaches
     `x-ccl-str` to its own requests from inside its HTTP client, so the
     only way to get one is to let the app make a request and watch.
 
+    `url` carries the whole search (`product_parser.library_url`): since
+    2026-12-02 that is the only way the page searches by itself.
+
     The token is REUSABLE — verified by replaying a captured one through
     curl and getting HTTP 200 with twelve ads — so one mint serves a whole
     run, and a 421 later in the run means it went stale, which is its own
     state (`token_rejected`) and is cured by minting another rather than
     by rotating an exit.
+
+    When TikTok answers the page's search with its 3D shape captcha, the
+    dialog is solved in the page (each image bought through `budget`) and
+    the search is OPENED AGAIN: after "Verification complete" the page's
+    own retried search got HTTP 421 and its form reset, while opening the
+    same address again was served (measured 2026-12-02). Not solved — no
+    key, `--solve-captcha never`, the budget spent, every answer refused —
+    raises `_CaptchaBlocked`.
     """
+    if budget is None:
+        budget = SolveBudget(run=page_flow.run_budget(args))
     status = None
-    try:
-        status = session.goto(url)
-    except DriverError as exc:
-        failure = _proxy_failure(exc)
-        if failure:
-            raise
-        logger.warning("Could not open %s (%s)", url, _mask_credentials(exc))
-
-    # Wait for the page to have something to click, through the shared
-    # primitive rather than a fixed sleep: a slow load then costs what it
-    # costs instead of the run pressing a button that is not there yet.
-    page_flow.wait_for_count(session.count_selector,
-                             page_flow.ready_selector(args.mode),
-                             page_flow.min_matches(args.mode),
-                             timeout_ms=page_flow.content_timeout_ms(args.mode))
-
-    token = session.capture_search_token(parser.SEARCH_PATH, TOKEN_HEADER)
-    if not token:
-        raise _TransportError(
-            f"could not mint an `{TOKEN_HEADER}` token from {url}. The Ad "
-            "Library's own search has to run once for the app to produce "
-            "one; if the page did not load or its Search button moved, "
-            "that is what to look at. Re-run with --dump-html to see what "
-            "arrived.")
-    session.search_token = token
-    logger.info("Minted an %s token (%d chars) — the run reuses it.",
-                TOKEN_HEADER, len(token))
-    return status
+    # Each captcha round either buys a solve or ends the loop, so the
+    # budget bounds it; the +2 bounds a dialog that never appears.
+    for _round in range(budget.limit + 2):
+        seen = session.open_search(url, parser.SEARCH_PATH, TOKEN_HEADER)
+        status = seen.get("nav_status", status)
+        state = (detect_page_state(b"", seen.get("status"), url,
+                                   seen.get("headers"))
+                 if "status" in seen else None)
+        if state == STATE_SHAPE_CAPTCHA:
+            logger.warning("TikTok answered the library's own search with "
+                           "its 3D shape captcha (\"Select 2 objects that "
+                           "are the same shape\").")
+            session.shape_captcha = True
+            # Third call site, same budget.
+            if handle_captcha_if_present(session, args, budget):
+                continue
+            raise _CaptchaBlocked(
+                "TikTok's 3D shape captcha was not solved, so no search "
+                "can be made: the run is blocked.")
+        token = seen.get("token")
+        if not token:
+            raise _TransportError(
+                f"could not mint an `{TOKEN_HEADER}` token from {url}. The Ad "
+                "Library's own search has to run once for the app to produce "
+                "one; if the page did not load or its Search button moved, "
+                "that is what to look at. Re-run with --dump-html to see what "
+                "arrived.")
+        session.search_token = token
+        session.search_request = seen.get("request")
+        logger.info("Minted an %s token (%d chars) — the run reuses it.",
+                    TOKEN_HEADER, len(token))
+        return status
+    raise _CaptchaBlocked(
+        "TikTok's 3D shape captcha kept coming back; the run is blocked.")
 
 
 def handle_captcha_if_present(session, args, budget: SolveBudget) -> bool:
@@ -795,8 +877,16 @@ def _handle_captcha_in_browser(session, args,
     detection is not the same as blocking, and a run that
     already has data must not die because a solve failed.
     """
+    shape = bool(getattr(session, "shape_captcha", False))
+    session.shape_captcha = False
     if args.solve_captcha == "never":
+        if shape:
+            logger.error("TikTok's 3D shape captcha is in the way and "
+                         "--solve-captcha is never: not solving it, so the "
+                         "run reports it as blocked (exit 3).")
         return False
+    if shape:
+        return _solve_shape_in_browser(session, args, budget)
     html = session.content()
     if not html:
         return False
@@ -853,6 +943,38 @@ def _handle_captcha_in_browser(session, args,
     return True
 
 
+def _solve_shape_in_browser(session, args, budget: SolveBudget) -> bool:
+    """TikTok's 3D shape dialog, answered in the page through 2Captcha.
+
+    Every image bought goes through `budget.spend()` inside
+    `solve_shape_captcha`; the budget draws on the run's `--max-solves`.
+    """
+    if not args.twocaptcha_key:
+        logger.error("TikTok's 3D shape captcha (\"Select 2 objects that are "
+                     "the same shape\") is in the way and no 2Captcha key is "
+                     "configured (--twocaptcha-key or TWOCAPTCHA_KEY), so it "
+                     "cannot be solved. The run reports it as blocked "
+                     "(exit 3).")
+        return False
+    if not budget.may_spend():
+        logger.error("TikTok's 3D shape captcha is in the way and the solve "
+                     "budget is spent (%d this page, --max-solves %d this "
+                     "run): not buying another.", budget.limit,
+                     page_flow.run_budget(args).limit)
+        return False
+    outcome = solve_shape_captcha(session.evaluate, session.click_at,
+                                  args.twocaptcha_key, budget)
+    if outcome == SHAPE_SOLVED:
+        return True
+    if outcome == SHAPE_ABSENT:
+        logger.warning("The search announced the shape captcha, but no "
+                       "dialog appeared on the page; nothing was bought.")
+    else:
+        logger.error("TikTok's 3D shape captcha was not solved (%s).",
+                     outcome)
+    return False
+
+
 # ---------------------------------------------------------------------------
 # One fetch, with the family's retry / block policy around it
 # ---------------------------------------------------------------------------
@@ -889,8 +1011,13 @@ def _call(session, args, url: str, body: Dict[str, Any], budget: SolveBudget,
         "referer": parser.UI_URL,
         TOKEN_HEADER: getattr(session, "search_token", "") or "",
     }
+    # The page's own client parameters ride along: without them the
+    # endpoint answered 421 after a solved captcha (2026-12-02).
+    url = parser.with_client_params(url, getattr(session, "search_request",
+                                                 None))
     status, payload = session.post_json(url, headers, body)
-    state = detect_page_state(payload, status, url)
+    state = detect_page_state(payload, status, url,
+                              getattr(session, "last_headers", None))
     logger.debug("%s -> http %s, state %s", label, status, state)
     return status, payload, state
 
@@ -905,7 +1032,7 @@ def _fetch_with_policy(session_box: Dict[str, Any], pw, args,
     rotation is a fresh browser, never a proxy swapped under a live
     session.
     """
-    budget = SolveBudget()
+    budget = SolveBudget(run=page_flow.run_budget(args))
     attempts = max(1, int(args.retries) + 1)
     blocked_seen = False
     status = payload = None
@@ -963,6 +1090,26 @@ def _fetch_with_policy(session_box: Dict[str, Any], pw, args,
                 logger.error("could not mint a fresh token: %s",
                              _mask_credentials(exc))
                 break
+
+        if state == STATE_SHAPE_CAPTCHA:
+            # The captcha is answered in the page, where its dialog is: the
+            # library's own search is opened again, solved there, and the
+            # token re-minted. Our own request carries no dialog to answer.
+            blocked_seen = True
+            logger.warning("%s: TikTok answered with its 3D shape captcha; "
+                           "opening the library's search to solve it.", label)
+            spent = budget.spent
+            try:
+                _prime_session(session_box["session"], args,
+                               session_box["prime_url"], budget)
+            except _TransportError as exc:
+                logger.error("%s: %s", label, _mask_credentials(exc))
+                break
+            if budget.spent > spent:
+                # A solve is not a retry: the page is asked again, and the
+                # budget, not --retries, bounds how often that happens.
+                attempts += 1
+                continue
 
         if page_flow.counts_as_blocked(state):
             blocked_seen = True
@@ -1113,8 +1260,14 @@ def _window(args) -> Tuple[int, int]:
     part of the QUESTION: two runs over different windows are different
     samples, not a change.
     """
+    cached = getattr(args, "_window_cache", None)
+    if cached:
+        return cached
     end = int(time.time())
     start = end - int(args.days) * 86400
+    # Computed once per run: the page opened to mint the token and every
+    # request after it then ask about the same window.
+    args._window_cache = (start, end)
     return start, end
 
 
@@ -1179,6 +1332,12 @@ def _run_ads(session_box, pw, args, pool) -> Tuple[List[Any], Dict[str, Any]]:
                 status, payload, state, was_blocked = _fetch_with_policy(
                     session_box, pw, args, pool, url, body,
                     f"{region} page {page}")
+            except _CaptchaBlocked as exc:
+                logger.error("%s page %d: %s", region, page, exc)
+                blocked = True
+                failed.append(index)
+                stopped_early[region] = STATE_SHAPE_CAPTCHA
+                break
             except _TransportError as exc:
                 # A rotation or transport switch inside the policy starts a
                 # new session and mints its token again; a failed mint
@@ -1382,7 +1541,8 @@ def scrape(args) -> int:
         args.concurrency = limit
 
     prime_region = regions[0]
-    prime_url = f"{parser.UI_URL}?region={prime_region}"
+    window_start, window_end = _window(args)
+    prime_url = library_url(prime_region, window_start, window_end)
 
     rows: List[Any] = []
     meta: Dict[str, Any] = {}
@@ -1405,6 +1565,17 @@ def scrape(args) -> int:
             try:
                 try:
                     _prime_session(session_box["session"], args, prime_url)
+                except _CaptchaBlocked as exc:
+                    # Blocked, not "not obtained": exit 3, with the reason
+                    # already logged by the handler (no key, the budget,
+                    # refused answers).
+                    logger.error("%s", exc)
+                    meta = {"stop_reason": "blocked", "blocked": True,
+                            "pages_completed": 0,
+                            "pages_failed": list(range(1, len(regions) + 1)),
+                            "regions_requested": regions,
+                            "why_each_region_stopped": {
+                                r: STATE_SHAPE_CAPTCHA for r in regions}}
                 except _TransportError as exc:
                     # No token means no page of the library can be asked for:
                     # the content was not obtained (exit 5). It used to end the
@@ -1424,6 +1595,9 @@ def scrape(args) -> int:
                           "blocked")}
     extra["engine"] = ENGINE_NAME
     extra["category"] = args.category
+    # Paid captcha solves this run bought, and the cap they were held to.
+    extra["solves_spent"] = page_flow.run_budget(args).spent
+    extra["max_solves"] = page_flow.run_budget(args).limit
 
     # Complete and exhaustive are different words, and on
     # this route the gap is the largest in the family. The library reports
@@ -1529,13 +1703,22 @@ def parse_args(argv: Optional[List[str]] = None):
                    default=2)
     p.add_argument("--twocaptcha-key", default=None,
                    help="2Captcha API key. Also read from TWOCAPTCHA_KEY. "
-                        "Not needed for this route.")
+                        "Since 2026-11-23 the library answers its search "
+                        "with a 3D shape captcha; with a key it is solved "
+                        "(2Captcha CoordinatesTask), without one the run "
+                        "exits 3.")
     p.add_argument("--captcha-api", choices=("v1", "v2"), default="v2")
     p.add_argument("--solve-captcha", choices=("never", "when-blocked", "always"),
                    default="when-blocked",
-                   help="No challenge has been observed on the Ad Library "
-                        "from the addresses this repo was built on, so this "
-                        "path is readiness rather than routine.")
+                   help="when-blocked (default) solves the library's 3D "
+                        "shape captcha when its search is answered with "
+                        "one; never reports that as blocked (exit 3).")
+    p.add_argument("--max-solves", type=page_flow.non_negative_int,
+                   default=page_flow.DEFAULT_MAX_SOLVES,
+                   help="Paid captcha solves for the whole run (default "
+                        "%d). Each captcha image is one solve; a refused "
+                        "answer loads a new image, which is another. 0 "
+                        "solves nothing." % page_flow.DEFAULT_MAX_SOLVES)
     p.add_argument("--min-score", type=float, default=0.3)
     p.add_argument("--transport", choices=("auto", "http", "browser"),
                    default="browser",

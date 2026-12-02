@@ -708,7 +708,7 @@ def check_a_browser_is_a_prerequisite_and_says_so():
               "TOKEN_HEADER" in src,
               "spelling it twice is how two call sites come to disagree")
         check("%s mints the token by watching the app's own request"
-              % module, "capture_search_token" in src)
+              % module, "def open_search" in src)
     readme = open(os.path.join(HERE, "README.md"), encoding="utf-8").read()
     check("the README says a browser is required here",
           "421" in readme and "x-ccl-str" in readme,
@@ -1621,23 +1621,47 @@ def check_every_solve_is_counted_against_the_budget():
               source.count("def _handle_captcha_in_browser") == 1,
               "the HTTP transport has no page to inject a token into, so "
               "the split is what keeps that answer in one place")
-        check("%s calls the solver from two places, as designed" % module,
-              calls == 2, "found %d call site(s)" % calls)
-        check("%s creates exactly one budget per attempt loop" % module,
-              source.count("budget = SolveBudget()") == 1,
-              "%d budget object(s)" % source.count("budget = SolveBudget()"))
+        # Three: before classification, after it, and in `_prime_session`
+        # when the library's own search is answered with the 3D shape
+        # captcha (2026-12-02) — the one place its dialog exists.
+        check("%s calls the solver from three places, as designed" % module,
+              calls == 3, "found %d call site(s)" % calls)
+        # Every budget object draws on the run's `--max-solves`: one per
+        # attempt loop, and one for a mint outside any loop.
+        drawn = source.count("SolveBudget(run=page_flow.run_budget(args))")
+        check("%s creates its budgets from the run's budget" % module,
+              drawn == 2 and source.count("SolveBudget(") == drawn,
+              "%d drawn, %d constructed" % (drawn,
+                                            source.count("SolveBudget(")))
         check("%s never counts a spend by hand" % module,
               "solves_bought" not in source,
               "a hand-rolled counter is the thing SolveBudget replaces")
 
-    # The object itself: the spend is counted inside, and the second
-    # attempt is refused.
-    budget = page_flow.SolveBudget()
+    # The object itself: the spend is counted inside, and the next one past
+    # the limit is refused.
+    budget = page_flow.SolveBudget(1)
     equal("the first spend is allowed", budget.spend(), True)
     equal("the second is not", budget.spend(), False)
     equal("and the count is kept by the object", budget.spent, 1)
     check("may_spend agrees with spend", not budget.may_spend())
     equal("a zero budget buys nothing", page_flow.SolveBudget(0).spend(), False)
+
+    # A page budget draws on the run's: `--max-solves` caps the whole run
+    # however many pages each had left.
+    run = page_flow.SolveBudget(2)
+    first, second = (page_flow.SolveBudget(3, run=run),
+                     page_flow.SolveBudget(3, run=run))
+    equal("page 1 may buy", first.spend(), True)
+    equal("page 2 may buy", second.spend(), True)
+    equal("...and page 1 may not buy a third for the run",
+          first.spend(), False)
+    equal("the run counted both", run.spent, 2)
+    check("a spent run budget refuses every page", not second.may_spend())
+    args = types.SimpleNamespace(max_solves=0)
+    check("--max-solves 0 buys nothing",
+          not page_flow.SolveBudget(run=page_flow.run_budget(args)).spend())
+    check("the run budget is made once per run",
+          page_flow.run_budget(args) is page_flow.run_budget(args))
 
     # And a solver call must sit behind it, not beside it.
     for module in ENGINES:
@@ -1655,8 +1679,28 @@ def check_every_solve_is_counted_against_the_budget():
         check("%s checks the budget before paying" % module,
               handler.index("budget.spend()") < handler.index("solve_recaptcha("),
               "the solver is reached before the budget is charged")
+        shape = source[source.index("def _solve_shape_in_browser"):]
+        shape = shape[:shape.index("\n\n\n")]
+        check("%s hands the shape solver the page's budget" % module,
+              "args.twocaptcha_key, budget)" in shape
+              and shape.index("budget.may_spend()")
+              < shape.index("solve_shape_captcha("))
 
-    equal("at most one purchase per page", page_flow.SOLVES_PER_PAGE, 1)
+    # The shape solver buys inside a loop (a refused answer loads a new
+    # image), so the guard must sit inside that loop, before the purchase.
+    import captcha_solver
+    source = inspect.getsource(captcha_solver.solve_shape_captcha)
+    check("solve_shape_captcha spends the budget before every createTask",
+          source.count("create_task(") == 1
+          and source.index("budget.spend()") < source.index("create_task("))
+    module_source = inspect.getsource(captcha_solver)
+    equal("createTask for a shape is bought from one place only",
+          module_source.count("= create_task("), 1)
+
+    # Three a page, because a refused shape answer is a NEW image (2 of 4
+    # accepted, 2026-12-02): one would end half of all runs at their first
+    # refusal. The run's cap is what limits money.
+    equal("at most three purchases per page", page_flow.SOLVES_PER_PAGE, 3)
 
 
 def check_a_dead_proxy_is_reported_as_a_proxy_failure():
@@ -2409,10 +2453,11 @@ def check_a_token_that_cannot_be_minted_is_a_transport_failure():
     page = types.SimpleNamespace(
         on=lambda *a: None, remove_listener=lambda *a: None,
         locator=lambda sel: types.SimpleNamespace(all=lambda: []),
-        wait_for_timeout=wait)
+        goto=lambda *a, **k: None, wait_for_timeout=wait)
     session = engine._BrowserSession(None, None, page, None, "", None)
     try:
-        session.capture_search_token("/search", "x-ccl-str")
+        session.open_search("https://library.tiktok.com/ads?region=DE",
+                            "/search", "x-ccl-str")
         raised = None
     except Exception as exc:                           # noqa: BLE001
         raised = exc

@@ -88,7 +88,7 @@ import re
 import time
 import logging
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
 
 import requests
@@ -1133,6 +1133,347 @@ INJECT_TOKEN_JS = """
 # solver now branches on challenge.kind, so the name is a misnomer — the
 # alias exists so older call sites keep working rather than to encourage it.
 solve_recaptcha_v3 = solve_recaptcha
+
+
+# ===========================================================================
+# TikTok's 3D shape captcha (bdturing "verify", subtype "3d")
+# ===========================================================================
+#
+# Since 2026-11-23 the Ad Library's search answers HTTP 200 with an EMPTY
+# body plus a `bdturing-verify: {"type":"verify","subtype":"3d",...}`
+# header, and the page then opens a dialog: "Select 2 objects that are the
+# same shape". Measured 2026-12-02 from a GitHub runner and a Hetzner server
+# with no proxy, and through a Scraping Browser profile; headless or headful.
+#
+# What answers it is 2Captcha's `CoordinatesTask` (API v2,
+# https://2captcha.com/api-docs/coordinates): an image, a comment, and the
+# points a worker clicks, in image pixels. The image `src` is WebP, which
+# createTask refuses (ERROR_IMAGE_TYPE_NOT_SUPPORTED), so the page converts
+# its own image to PNG at its natural size (fetch + canvas: the image host
+# answers CORS, while drawing the <img> element itself taints the canvas).
+# No imaging library is needed.
+#
+# The operations the engines supply are NAMED, not snippets in a driver's
+# dialect: `evaluate` (a function expression, run in the page) and
+# `click(x, y)` (a real mouse click at viewport coordinates). Every task
+# bought goes through `budget.spend()` first.
+
+SHAPE_CAPTCHA_IMAGE_SELECTOR = "#captcha-verify-image"
+SHAPE_CAPTCHA_DEFAULT_PROMPT = "Select 2 objects that are the same shape"
+# The page's own prompt is short; this addition is what the accepted solves
+# of 2026-12-02 were sent with.
+SHAPE_CAPTCHA_HINT = ("Click the two objects that have the same 3D shape "
+                      "(letters, digits and shapes count as objects).")
+SHAPE_CAPTCHA_CLICKS = 2
+# CoordinatesTask's documented limits on `body`.
+COORDINATES_MAX_BYTES = 600 * 1024
+COORDINATES_MAX_SIDE = 1000
+COORDINATES_IMAGE_KINDS = ("png", "jpeg", "gif")
+
+# Outcomes of one `solve_shape_captcha` call.
+SHAPE_SOLVED = "solved"            # the page accepted an answer
+SHAPE_ABSENT = "absent"            # no dialog appeared: nothing was bought
+SHAPE_BUDGET_SPENT = "budget_spent"
+SHAPE_FAILED = "failed"            # the solver or the page failed
+
+# Where the dialog is, where Confirm is, and what it asks. Cheap and
+# synchronous, so it doubles as the "is the dialog still open" poll.
+SHAPE_CAPTCHA_STATE_JS = """
+() => {
+  const el = document.querySelector('#captcha-verify-image');
+  if (!el) { return null; }
+  const r = el.getBoundingClientRect();
+  const style = window.getComputedStyle(el);
+  if (r.width < 2 || r.height < 2 || style.visibility === 'hidden'
+      || style.display === 'none') { return null; }
+  let confirm = document.querySelector('.verify-captcha-submit-button');
+  if (!confirm) {
+    confirm = Array.from(document.querySelectorAll('div,button,a')).reverse()
+      .find((e) => (e.innerText || '').trim() === 'Confirm') || null;
+  }
+  const c = confirm ? confirm.getBoundingClientRect() : null;
+  let prompt = '';
+  let node = el.parentElement;
+  for (let i = 0; node && i < 8 && !prompt; i += 1, node = node.parentElement) {
+    const first = (node.innerText || '').split('\\n').map((t) => t.trim())
+      .find((t) => t.length > 0);
+    if (first) { prompt = first; }
+  }
+  return {src: el.src || '', prompt: prompt,
+          box: {x: r.x, y: r.y, width: r.width, height: r.height},
+          natural: [el.naturalWidth, el.naturalHeight],
+          confirm: c && c.width > 0 ? {x: c.x + c.width / 2,
+                                       y: c.y + c.height / 2} : null};
+}
+"""
+
+# The challenge image as PNG at its natural size.
+SHAPE_CAPTCHA_IMAGE_JS = """
+async () => {
+  const el = document.querySelector('#captcha-verify-image');
+  if (!el || !el.src) { return null; }
+  try {
+    const response = await fetch(el.src);
+    const bitmap = await createImageBitmap(await response.blob());
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    return {png: canvas.toDataURL('image/png'), width: bitmap.width,
+            height: bitmap.height};
+  } catch (err) {
+    return {error: String(err)};
+  }
+}
+"""
+
+
+def image_kind(data: bytes) -> str:
+    """'png', 'jpeg', 'gif', 'webp' or 'unknown', from the magic bytes."""
+    if not data:
+        return "unknown"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return "unknown"
+
+
+def image_size(data: bytes) -> Optional[Tuple[int, int]]:
+    """(width, height) of a PNG or GIF, or None for anything else."""
+    kind = image_kind(data)
+    if kind == "png" and len(data) >= 24:
+        return (int.from_bytes(data[16:20], "big"),
+                int.from_bytes(data[20:24], "big"))
+    if kind == "gif" and len(data) >= 10:
+        return (int.from_bytes(data[6:8], "little"),
+                int.from_bytes(data[8:10], "little"))
+    return None
+
+
+def decode_data_url(url: Any) -> bytes:
+    """The bytes of a `data:...;base64,` URL, or b"" if it is not one."""
+    if not isinstance(url, str) or not url.startswith("data:") \
+            or "," not in url:
+        return b""
+    head, _, body = url.partition(",")
+    if not head.endswith(";base64"):
+        return b""
+    try:
+        return base64.b64decode(body)
+    except (ValueError, TypeError):
+        return b""
+
+
+def shape_comment(prompt: Optional[str]) -> str:
+    """The worker's instruction: the page's own prompt plus the hint."""
+    text = (prompt or "").strip().rstrip(":").strip()
+    if not text:
+        text = SHAPE_CAPTCHA_DEFAULT_PROMPT
+    return f"{text}. {SHAPE_CAPTCHA_HINT}"
+
+
+def coordinates_task(image: bytes, prompt: Optional[str] = None,
+                     clicks: int = SHAPE_CAPTCHA_CLICKS) -> Dict[str, Any]:
+    """The createTask `task` object, or CaptchaUnsolvable BEFORE any spend.
+
+    A WebP body is refused by the API (ERROR_IMAGE_TYPE_NOT_SUPPORTED,
+    measured 2026-12-02), so it is refused here rather than sent.
+    """
+    kind = image_kind(image)
+    if kind not in COORDINATES_IMAGE_KINDS:
+        raise CaptchaUnsolvable(
+            f"CoordinatesTask takes JPEG, PNG or GIF; the image is {kind}")
+    if len(image) > COORDINATES_MAX_BYTES:
+        raise CaptchaUnsolvable(
+            f"the image is {len(image)} bytes; CoordinatesTask takes at most "
+            f"{COORDINATES_MAX_BYTES}")
+    size = image_size(image)
+    if size and max(size) > COORDINATES_MAX_SIDE:
+        raise CaptchaUnsolvable(
+            f"the image is {size[0]}x{size[1]}; CoordinatesTask takes at most "
+            f"{COORDINATES_MAX_SIDE} px a side")
+    return {"type": "CoordinatesTask",
+            "body": base64.b64encode(image).decode("ascii"),
+            "comment": shape_comment(prompt),
+            "minClicks": int(clicks), "maxClicks": int(clicks)}
+
+
+def scale_points(points: List[Dict[str, Any]], image_size_px: Tuple[int, int],
+                 box: Dict[str, float]) -> List[Tuple[float, float]]:
+    """Image-pixel answers to viewport coordinates inside the shown image."""
+    width, height = image_size_px
+    if not width or not height:
+        return []
+    out = []
+    for point in points or []:
+        try:
+            x, y = float(point["x"]), float(point["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((box["x"] + x * box["width"] / width,
+                    box["y"] + y * box["height"] / height))
+    return out
+
+
+def _api_v2(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        response = requests.post(f"{TWOCAPTCHA_API_V2}/{method}", json=payload,
+                                 timeout=30)
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(f"2Captcha {method} failed: {_redact(exc)}") \
+            from None
+
+
+def create_task(api_key: str, task: Dict[str, Any]) -> Any:
+    """createTask; the task id, or RuntimeError naming the API's error code."""
+    created = _api_v2("createTask", {"clientKey": api_key, "task": task})
+    if created.get("errorId"):
+        raise RuntimeError(f"createTask failed: {created.get('errorCode')}")
+    return created["taskId"]
+
+
+def wait_for_solution(api_key: str, task_id: Any, max_wait: float = 150.0,
+                      poll_interval: float = 5.0,
+                      sleep: Callable[[float], None] = time.sleep
+                      ) -> Dict[str, Any]:
+    """Poll getTaskResult until the task is ready; return the whole result."""
+    waited = 0.0
+    while waited < max_wait:
+        sleep(poll_interval)
+        waited += poll_interval
+        result = _api_v2("getTaskResult",
+                         {"clientKey": api_key, "taskId": task_id})
+        if result.get("errorId"):
+            raise RuntimeError(
+                f"getTaskResult failed: {result.get('errorCode')}")
+        if result.get("status") == "ready":
+            result["_waited"] = waited
+            return result
+    raise TimeoutError(f"2Captcha returned no answer within {max_wait:.0f}s")
+
+
+def report_incorrect(api_key: str, task_id: Any) -> bool:
+    """reportIncorrect, best effort: the site refused the answer."""
+    try:
+        return not _api_v2("reportIncorrect",
+                           {"clientKey": api_key,
+                            "taskId": task_id}).get("errorId")
+    except RuntimeError as exc:
+        logger.warning("%s", exc)
+        return False
+
+
+def _poll(evaluate, js: str, until, timeout: float, sleep,
+          interval: float = 0.5):
+    """Evaluate `js` until `until(value)` or the timeout; the last value."""
+    deadline = time.time() + timeout
+    value = evaluate(js)
+    while not until(value) and time.time() < deadline:
+        sleep(interval)
+        value = evaluate(js)
+    return value
+
+
+def solve_shape_captcha(evaluate: Callable[..., Any],
+                        click: Callable[[float, float], Any],
+                        api_key: str, budget,
+                        sleep: Callable[[float], None] = time.sleep,
+                        appear_timeout: float = 25.0,
+                        settle_timeout: float = 12.0,
+                        max_wait: float = 150.0) -> str:
+    """Answer the 3D shape dialog in the page; one SHAPE_* outcome.
+
+    Each image is one purchase, and `budget.spend()` is called before every
+    one. A refused answer loads a new image (`captcha/verify` answers
+    VerifyFailedErr), which is reported with reportIncorrect and, while the
+    budget allows, answered again as a new purchase.
+    """
+    state = _poll(evaluate, SHAPE_CAPTCHA_STATE_JS, lambda v: bool(v),
+                  appear_timeout, sleep)
+    if not state:
+        return SHAPE_ABSENT
+    attempt = 0
+    while True:
+        attempt += 1
+        if not budget.may_spend():
+            logger.warning("The shape captcha is still open and the solve "
+                           "budget is spent (%r): not buying another.", budget)
+            return SHAPE_BUDGET_SPENT
+        shot = evaluate(SHAPE_CAPTCHA_IMAGE_JS) or {}
+        image = decode_data_url(shot.get("png"))
+        if not image:
+            logger.warning("Could not read the shape captcha's image as PNG "
+                           "(%s); nothing was bought.",
+                           shot.get("error") or "no image")
+            return SHAPE_FAILED
+        try:
+            task = coordinates_task(image, state.get("prompt"))
+        except CaptchaUnsolvable as exc:
+            logger.warning("Shape captcha not sent: %s", exc)
+            return SHAPE_FAILED
+        if not budget.spend():
+            return SHAPE_BUDGET_SPENT
+        started = time.time()
+        try:
+            task_id = create_task(api_key, task)
+            result = wait_for_solution(api_key, task_id, max_wait=max_wait,
+                                       sleep=sleep)
+        except Exception as exc:                       # noqa: BLE001
+            logger.warning("Shape captcha solve %d failed: %s", attempt,
+                           _redact(exc))
+            return SHAPE_FAILED
+        points = (result.get("solution") or {}).get("coordinates") or []
+        logger.info("Shape captcha solve %d: %d point(s) in %.0fs, cost %s.",
+                    attempt, len(points), time.time() - started,
+                    result.get("cost"))
+        # The box is re-read: the answer took seconds, and a dialog that
+        # moved would turn a right answer into a wrong click.
+        current = evaluate(SHAPE_CAPTCHA_STATE_JS)
+        if not current or current.get("src") != state.get("src"):
+            logger.warning("The shape captcha changed while it was being "
+                           "solved; the answer is for an image that is gone.")
+            if not current:
+                return SHAPE_FAILED
+            state = current
+            continue
+        targets = scale_points(points, (shot.get("width") or 0,
+                                        shot.get("height") or 0),
+                               current["box"])
+        if len(targets) < SHAPE_CAPTCHA_CLICKS or not current.get("confirm"):
+            report_incorrect(api_key, task_id)
+            logger.warning("Shape captcha solve %d: %d usable point(s) and "
+                           "Confirm %s; reported as incorrect.", attempt,
+                           len(targets),
+                           "found" if current.get("confirm") else "not found")
+            return SHAPE_FAILED
+        for x, y in targets:
+            click(x, y)
+            sleep(0.6)
+        click(current["confirm"]["x"], current["confirm"]["y"])
+        after = _poll(evaluate, SHAPE_CAPTCHA_STATE_JS,
+                      lambda v: not v or v.get("src") != current.get("src"),
+                      settle_timeout, sleep)
+        if not after:
+            logger.info("Shape captcha accepted on solve %d.", attempt)
+            return SHAPE_SOLVED
+        if after.get("src") != current.get("src"):
+            report_incorrect(api_key, task_id)
+            logger.warning("Shape captcha solve %d was refused by the page "
+                           "(a new image loaded); reported as incorrect.",
+                           attempt)
+            sleep(1.5)
+            state = evaluate(SHAPE_CAPTCHA_STATE_JS) or after
+            continue
+        logger.warning("Shape captcha solve %d: the dialog neither closed nor "
+                       "changed within %.0fs.", attempt, settle_timeout)
+        return SHAPE_FAILED
 
 
 # ===========================================================================
