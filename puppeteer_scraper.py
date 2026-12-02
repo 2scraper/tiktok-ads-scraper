@@ -453,8 +453,12 @@ class _BrowserSession:
             except Exception as exc:                       # noqa: BLE001
                 if _proxy_failure(exc):
                     raise
-                logger.warning("Could not open %s (%s)", url,
-                               _mask_credentials(exc))
+                seen["nav_error"] = _mask_credentials(exc)
+                logger.warning("Could not open %s (%s)", url, seen["nav_error"])
+                if page_flow.navigation_interrupted(seen["nav_error"]):
+                    # Cut short by the page's own navigation: the caller opens
+                    # it again rather than waiting for a search that never left.
+                    return seen
             self._wait_until(lambda: "status" in seen, 25)
             if "token" not in seen:
                 # The page did not search by itself: press its Search.
@@ -805,9 +809,8 @@ def _prime_session(session, args, url: str,
     if budget is None:
         budget = SolveBudget(run=page_flow.run_budget(args))
     status = None
-    # Each captcha round either buys a solve or ends the loop, so the
-    # budget bounds it; the +2 bounds a dialog that never appears.
-    for _round in range(budget.limit + 2):
+    rounds = reopens = 0
+    while True:
         seen = session.open_search(url, parser.SEARCH_PATH, TOKEN_HEADER)
         status = seen.get("nav_status", status)
         state = (detect_page_state(b"", seen.get("status"), url,
@@ -817,14 +820,33 @@ def _prime_session(session, args, url: str,
             logger.warning("TikTok answered the library's own search with "
                            "its 3D shape captcha (\"Select 2 objects that "
                            "are the same shape\").")
+            # Each captcha round either buys a solve or ends the loop, so
+            # the budget bounds it; the +1 bounds a dialog never shown.
+            rounds += 1
+            if rounds > budget.limit + 1:
+                raise _CaptchaBlocked("TikTok's 3D shape captcha kept "
+                                      "coming back; the run is blocked.")
             session.shape_captcha = True
             # Third call site, same budget.
             if handle_captcha_if_present(session, args, budget):
+                # The page resets itself after "Verification complete";
+                # opening the search during that navigation was aborted
+                # (net::ERR_ABORTED, 2026-12-02). Let it settle first.
+                time.sleep(page_flow.SETTLE_AFTER_SOLVE_S)
                 continue
             raise _CaptchaBlocked(
                 "TikTok's 3D shape captcha was not solved, so no search "
                 "can be made: the run is blocked.")
         token = seen.get("token")
+        if (not token and reopens < page_flow.REOPEN_RETRIES
+                and page_flow.navigation_interrupted(seen.get("nav_error"))):
+            # Transient: open it again. Never a solve.
+            reopens += 1
+            logger.warning("Opening the search was interrupted by the "
+                           "page's own navigation; opening it again "
+                           "(%d/%d).", reopens, page_flow.REOPEN_RETRIES)
+            time.sleep(page_flow.REOPEN_DELAY_S)
+            continue
         if not token:
             raise _TransportError(
                 f"could not mint an `{TOKEN_HEADER}` token from {url}. The Ad "
@@ -837,8 +859,6 @@ def _prime_session(session, args, url: str,
         logger.info("Minted an %s token (%d chars) — the run reuses it.",
                     TOKEN_HEADER, len(token))
         return status
-    raise _CaptchaBlocked(
-        "TikTok's 3D shape captcha kept coming back; the run is blocked.")
 
 
 def handle_captcha_if_present(session, args, budget: SolveBudget) -> bool:

@@ -3886,6 +3886,108 @@ def check_a_remote_playwright_browser_searches_from_inside_the_page():
           and json.loads(sent[0][1]["body"]) == {"query": ""})
 
 
+def check_an_aborted_reopen_after_a_solve_is_opened_again():
+    """After "Verification complete" the page resets itself, and the canary's
+    re-open 0.2 s later failed with `net::ERR_ABORTED`: no search was sent,
+    the mint failed and the run exited 5 with the captcha paid for
+    (2026-12-02). An interrupted navigation is opened again, a bounded
+    number of times, and never buys another solve."""
+    P = product_parser
+    check("Playwright's wording is an interrupted navigation",
+          page_flow.navigation_interrupted(
+              "Page.goto: net::ERR_ABORTED at https://library.tiktok.com/ads"))
+    check("...and its 'interrupted by another navigation'",
+          page_flow.navigation_interrupted(
+              'Navigation to "u" is interrupted by another navigation to "v"'))
+    check("...and chromedriver's", page_flow.navigation_interrupted(
+        "unknown error: net::ERR_ABORTED"))
+    check("a dead proxy is not", not page_flow.navigation_interrupted(
+        "net::ERR_PROXY_CONNECTION_FAILED"))
+    check("nothing is not", not page_flow.navigation_interrupted(None))
+    aborted = {"nav_error": "Page.goto: net::ERR_ABORTED at "
+                            "https://library.tiktok.com/ads?region=DE"}
+    url = P.library_url("DE", 1793652812, 1796244812)
+    saved_delays = (page_flow.SETTLE_AFTER_SOLVE_S, page_flow.REOPEN_DELAY_S)
+    page_flow.SETTLE_AFTER_SOLVE_S = page_flow.REOPEN_DELAY_S = 0
+    try:
+        for name in ENGINES:
+            engine = _import_engine(name)
+            if engine is None:
+                skip(name, "engine library absent")
+                continue
+            calls, solve = _fake_solver(engine)
+            saved = engine.solve_shape_captcha
+            engine.solve_shape_captcha = solve
+            buf = io.StringIO()
+            try:
+                args = _fault_args(engine, twocaptcha_key="k",
+                                   solve_captcha="when-blocked")
+                session = _ShapeSession([_gated(), dict(aborted), _served()])
+                try:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        engine._prime_session(session, args, url)
+                    raised = None
+                except Exception as exc:               # noqa: BLE001
+                    raised = exc
+                check("%s: an aborted re-open after a solve still mints"
+                      % name, raised is None, repr(raised))
+                equal("%s: ...from the next open" % name,
+                      getattr(session, "search_token", None), "tok-fresh")
+                equal("%s: ...three opens, one solve" % name,
+                      (len(session.opened), len(calls)), (3, 1))
+
+                # Bounded: aborted every time ends as a failed mint, with
+                # no second solve.
+                calls.clear()
+                session = _ShapeSession([_gated()] + [dict(aborted)] * 10)
+                try:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        engine._prime_session(session, args, url)
+                    raised = None
+                except Exception as exc:               # noqa: BLE001
+                    raised = exc
+                check("%s: an open aborted every time is a failed mint"
+                      % name, isinstance(raised, engine._TransportError)
+                      and not isinstance(raised, engine._CaptchaBlocked),
+                      repr(raised))
+                equal("%s: ...after %d re-opens, still one solve"
+                      % (name, page_flow.REOPEN_RETRIES),
+                      (len(session.opened), len(calls)),
+                      (2 + page_flow.REOPEN_RETRIES, 1))
+            finally:
+                engine.solve_shape_captcha = saved
+    finally:
+        page_flow.SETTLE_AFTER_SOLVE_S, page_flow.REOPEN_DELAY_S = saved_delays
+
+    # Playwright's own open_search: a goto that raises ERR_ABORTED returns
+    # at once with the error recorded, instead of waiting out 45 s for a
+    # search that never left.
+    engine = _import_engine("playwright_scraper")
+    if engine is None:
+        return
+    err = engine.DriverError[0]("Page.goto: net::ERR_ABORTED at " + url)
+
+    def goto(*a, **k):
+        raise err
+
+    def wait(ms):
+        raise AssertionError("waited for a search after an aborted goto")
+
+    page = types.SimpleNamespace(on=lambda *a: None,
+                                 remove_listener=lambda *a: None,
+                                 goto=goto, wait_for_timeout=wait)
+    session = engine._BrowserSession(None, None, page, None, "", None)
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf), redirect_stderr(buf):
+            seen = session.open_search(url, "/api/v1/search", "x-ccl-str")
+    except Exception as exc:                           # noqa: BLE001
+        seen = {"raised": repr(exc)}
+    check("playwright_scraper: an aborted goto is reported, not waited out",
+          page_flow.navigation_interrupted(seen.get("nav_error"))
+          and "token" not in seen, repr(seen))
+
+
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")
           and callable(v) and k != "check"]
 

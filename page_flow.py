@@ -305,6 +305,37 @@ class SolveBudget:
         return f"SolveBudget(spent={self.spent}/{self.limit}{run})"
 
 
+# ---------------------------------------------------------------------------
+# Re-opening the search after a solve
+# ---------------------------------------------------------------------------
+#
+# After "Verification complete" the page retries its own search (HTTP 421)
+# and resets its form, which navigates. Opening the search again at that
+# moment can lose the race: measured 2026-12-02 in the canary, the re-open
+# 0.2 s after an accepted solve failed with `net::ERR_ABORTED`, no search was
+# sent, and the run exited 5 with the captcha already paid for. So the page
+# is given a moment first, and an INTERRUPTED navigation is opened again
+# rather than read as a failed mint. Neither buys a solve.
+SETTLE_AFTER_SOLVE_S = 3.0
+REOPEN_RETRIES = 3
+REOPEN_DELAY_S = 2.0
+
+# How each driver words "this navigation was cut short by another one".
+_INTERRUPTED_MARKERS = ("err_aborted", "interrupted by another navigation",
+                        "navigation interrupted", "frame was detached")
+
+
+def navigation_interrupted(error) -> bool:
+    """True for a navigation aborted by the page's own, a transient failure.
+
+    Playwright: `net::ERR_ABORTED`, "interrupted by another navigation";
+    pyppeteer: `net::ERR_ABORTED at <url>`, "frame was detached"; Selenium
+    (chromedriver): `unknown error: net::ERR_ABORTED`.
+    """
+    text = str(error or "").lower()
+    return bool(text) and any(m in text for m in _INTERRUPTED_MARKERS)
+
+
 def run_budget(args) -> SolveBudget:
     """The run's `--max-solves` budget, created once and kept on `args`."""
     budget = getattr(args, "_run_solves", None)
