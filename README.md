@@ -6,7 +6,7 @@
 [![python](https://img.shields.io/badge/python-3.9%20%7C%203.12-blue)](pyproject.toml)
 [![licence](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
 [![engines](https://img.shields.io/badge/engines-Playwright%20%7C%20Selenium%20%7C%20pyppeteer%20%7C%20CDP-informational)](#quick-start)
-[![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen)](#requirements)
+[![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen)](#requirements-and-access)
 
 **TikTok ads scraper** — an open-source (MIT) Python tool that reads the TikTok Ad Library, TikTok's EU ad library at library.tiktok.com and writes each ad's advertiser, creatives and media URLs, first and last shown dates and TikTok's audience bucket, across 33 regions, to JSON or CSV. It needs no account and no proxy. One header minted by the library's own JavaScript gates the search, so a browser is a prerequisite, and since 2026-11-23 the search is also behind a captcha, which the engines solve through a 2Captcha API key (measured 2026-12-02). Use it to build a dataset of ads by region or advertiser, or compare two runs with `diff_runs.py`.
 
@@ -17,45 +17,161 @@ policy reason where an ad was rejected. 33 regions.
 Playwright, Selenium or Puppeteer. No account, no proxy; a 2Captcha key
 for the search's captcha (since 2026-11-23).
 
----
+## Example output
 
-## Requirements
+```json
+[
+  {
+    "source": "library.tiktok.com",
+    "scraped_at": "2026-09-22T22:26:45Z",
+    "url": "https://library.tiktok.com/ads/detail/?ad_id=1877066373930178&region=DE",
+    "sku": "1877066373930178",
+    "title": "back in stock & buy more save more today only!!!!",
+    "ad_id": "1877066373930178",
+    "row_key": "DE:1877066373930178",
+    "advertiser_name": "安徽金尚机械制造股份有限公司",
+    "region": "DE",
+    "first_shown_at": "2026-09-22T22:03:03+00:00",
+    "last_shown_at": "2026-09-22T22:03:03+00:00",
+    "days_shown": 0,
+    "creative_type": "video+image",
+    "video_count": 1,
+    "image_count": 1,
+    "video_urls": [
+      "https://library.tiktok.com/api/v1/cdn/1790116006/video/aHR0c…"
+    ],
+    "cover_urls": [
+      "https://p16-common-sign.tiktokcdn.com/ad-site-i18n-sg/202609…"
+    ],
+    "image_urls": [
+      "https://p16-common-sign.tiktokcdn.com/ad-site-i18n-sg/202609…"
+    ],
+    "audit_status": "1",
+    "sor_audit_status": "1",
+    "show_mode": 1,
+    "ad_type": "2",
+    "rejection_info": null,
+    "estimated_audience": "0-1K",
+    "page": 1,
+    "position": 3
+  },
+  {
+    "source": "library.tiktok.com",
+    "scraped_at": "2026-09-22T22:26:45Z",
+    "url": "https://library.tiktok.com/ads/detail/?ad_id=1877066062400801&region=DE",
+    "sku": "1877066062400801",
+    "title": "регистрируйся по ссылке",
+    "ad_id": "1877066062400801",
+    "row_key": "DE:1877066062400801",
+    "advertiser_name": null,
+    "region": "DE",
+    "first_shown_at": "2026-09-22T21:52:44+00:00",
+    "last_shown_at": "2026-09-22T21:52:44+00:00",
+    "days_shown": 0,
+    "creative_type": "image",
+    "video_count": null,
+    "image_count": 1,
+    "video_urls": null,
+    "cover_urls": null,
+    "image_urls": [
+      "https://p16-common-sign.tiktokcdn.com/ad-site-i18n-sg/202609…"
+    ],
+    "audit_status": "1",
+    "sor_audit_status": "3",
+    "show_mode": 2,
+    "ad_type": "2",
+    "rejection_info": "{\"affected_regions\": [\"DK\"], \"automated_notice\": \"we have used automated measures in making this decision.\", \"hit_illegal_content_reason\": 0, \"reasons\": [\"Our review shows that your advertising content may violate TikTok's advertising policies by promoting misleading employment or money-making opportunities. This may include unclear job or opportunity descriptions, misleading language about qualification requirements, or instructions for users to communicate outside the platform\"], \"reporting_source\": \"We proactively enforce our Advertising Policies through a mix of technology and human moderation. We have detected this policy violation using automated measures.\"}",
+    "estimated_audience": "0-1K",
+    "page": 2,
+    "position": 10
+  }
+]
+```
 
-- One browser engine: Playwright (recommended), Selenium or pyppeteer.
-- **A 2Captcha API key** (`TWOCAPTCHA_KEY`), since 2026-11-23: every search
-  has a captcha in front of it, and the engines solve it — see
-  [Captchas](#captchas). Without a key the run exits `3` (blocked).
-- No TikTok account and no proxy. Through a 2Captcha Scraping Browser API
-  profile (`--cdp-endpoint`) the same captcha appeared and was solved on
-  2026-12-02, but the run's own searches were then refused (HTTP 421) while
-  Playwright sent them from this machine; they are now sent from inside the
-  remote page, which has not yet been verified live (the endpoint answered
-  HTTP 500 to every connection afterwards).
+Two of the rows in [sample_output.json](sample_output.json) (21 rows, 26 columns), read from region DE, two cursor pages, on 2026-09-22. Media URLs are shortened here; the file holds them whole. The second ad is published without an advertiser name and carries TikTok's own policy reason in `rejection_info`. The sample predates the captcha of 2026-11-23; the columns have not changed since.
 
-`library.tiktok.com` is TikTok's advertising transparency library, run to
-satisfy EU/EEA obligations. Its search endpoint is a plain POST. Measured
-**2026-09-22** from Hetzner, Helsinki, it was served to a bare datacentre
-address with no credentials of any kind:
+## Requirements and access
 
-| request | result |
+| | |
 |---|---|
-| the browser's headers | HTTP 200, 12 ads |
-| the same, **minus `x-ccl-str`** | **HTTP 421** |
-| `content-type` + `user-agent` + `referer` + `x-ccl-str` only | HTTP 200, 12 ads |
+| Runtime | Python 3.9 or newer; Playwright with its Chromium (recommended), Selenium or pyppeteer — one engine per virtualenv. A browser is required, not a fallback: one header that gates the search is minted by the library's own JavaScript (see [Why a browser](#why-a-browser)) |
+| Coverage | TikTok's EU Ad Library (`library.tiktok.com`): each ad's advertiser, creatives and media URLs, first and last shown dates, TikTok's audience bucket and, on a rejected ad, its policy reason, in 33 regions (the EU/EEA, CH, GB and TR). No account or login. See [Coverage and limitations](#coverage-and-limitations) |
+| Required for the documented scenario | **A 2Captcha API key** (`TWOCAPTCHA_KEY`), since 2026-11-23: every search has a captcha in front of it, and the engines solve it in the page (see [Captchas](#captchas)). Without a key the run exits `3` (blocked) |
+| Not required | A TikTok account or a proxy. The captcha appeared for every client measured on 2026-12-02 — a GitHub runner and a Hetzner server with no proxy, and a Scraping Browser profile — so a different exit does not avoid it |
+| Optional: 2Captcha Scraping Browser API | `--cdp-endpoint` (`TIKTOK_CDP_ENDPOINT`): runs the browser remotely instead of on your machine. The same key solves the captcha there; the canary's Scraping Browser job (an EU `country-de` profile) collected 36 ads on 2026-12-03 |
+| Optional: a proxy | `--proxy` / `--proxy-file` (`TIKTOK_PROXY`): another exit; not needed for any measured scenario |
+| Cost | Captcha solving is billed per solve: about **$0.0012 a solve** on 2026-12-02, one to three solves a run. `--max-solves` caps a run (default **6**; up to 3 for one page) |
+| Measured | 2026-12-03 at commit `fb4bd7a`: the weekly canary from a bare GitHub runner and through a Scraping Browser profile, both green. See [Verification](#verification) |
 
-So exactly **one header** gates it — and that header is minted by the
-library's own JavaScript. There is no global to read it from, and a plain
-`fetch` issued from inside the page gets 421 too, because the app attaches
-it in its own HTTP client.
+## Quick start
 
-**That makes a browser a prerequisite here, not a fallback** — the reverse
-of tiktok-profile-scraper and tiktok-video-scraper, whose pages are
-server-rendered. The engine
-opens the library, lets it search once, keeps the header it sent, and every
-request after that is a cheap POST. `--transport http` is refused up front
-with that reason rather than failing later on a 421 nobody can interpret.
+```bash
+git clone https://github.com/2scraper/tiktok-ads-scraper
+cd tiktok-ads-scraper
+python3 -m venv venv
+./venv/bin/pip install -r requirements.txt -r requirements-playwright.txt
+./venv/bin/python -m playwright install chromium
+cp .env.example .env       # then set TWOCAPTCHA_KEY in it (see Captchas)
+./venv/bin/python playwright_scraper.py --region DE
+```
 
----
+It writes `tiktok_ads.json` (`--out` sets the prefix; `--format csv` or `both` for CSV) and `tiktok_ads.meta.json` beside it, with the run's status, why each region stopped, the solves spent and the share of the library the run covered. The default is three cursor pages, up to 36 ads per region.
+
+If the run does not end with exit 0:
+
+* **exit 3, blocked** — the captcha was not solved: no key, `--solve-captcha never`, `--max-solves` spent, or every answer refused. Set `TWOCAPTCHA_KEY` and run again.
+* **exit 4, zero ads** — the library answered `total: 0`, for example a `--query` that matched nothing. That is a real answer.
+* **exit 5 or 6, not obtained or partial** — 5: no ads were obtained (including a response that states ads exist and carries none, or a browser that could not start); 6: some ads were saved, then a region stopped early or its listing was cut short. See [Exit codes](#exit-codes).
+
+Setup, `.env` and exit codes for the whole family: [How to run the 2scraper scrapers](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers).
+
+**One clone, one virtualenv.** The four tiktok-* repos share top-level
+module names (`product_parser`, `output_writer`, `playwright_scraper`, …),
+so `pip install .` of two of them into one environment makes the second
+silently replace the first. The commands above never do that — keep it
+that way, and give each repo its own venv.
+
+Several regions, deeper, both formats:
+
+```bash
+./venv/bin/python playwright_scraper.py --region DE,FR,GB,IT \
+    --pages 10 --days 90 --format both
+```
+
+A named advertiser:
+
+```bash
+./venv/bin/python playwright_scraper.py --region DE --query nike
+```
+
+## Coverage and limitations
+
+- **33 regions, and only those.** The library covers the EU/EEA, Switzerland, the UK and Turkey; `--region US` is refused with that reason (see [Scope](#scope-33-regions-and-the-rest-of-the-world-is-not-one-of-them)).
+- **Twelve ads a request, and a vast catalogue.** The library reported 17,343,646 ads for Germany alone; a hundred-page run holds 1,200 of them. A **complete** run is not an exhaustive one: the sidecar records `sample_share_pct` (see [Complete is not exhaustive](#complete-is-not-exhaustive-and-here-the-gap-is-enormous)).
+- **An ad id is not unique across regions.** The same EU ad buy is listed in several member states; rows join on `row_key` (`{region}:{ad_id}`). See [Read this before you trust a page count](#read-this-before-you-trust-a-page-count).
+- **No spend or impressions.** TikTok publishes both fields and both were empty on all 216 ads measured, so they are not columns (see [What you get](#what-you-get)).
+- **A captcha in front of every search since 2026-11-23**, solved with a paid 2Captcha key; 8 of 13 answers were accepted on 2026-12-02, and a refused answer costs another solve.
+- **A keyword search matches more than the advertiser's name**, so `--query` returns resellers too.
+- **No 2Captcha Scraper API path.** A service that fetches a URL cannot mint the header the search needs; the three browser engines do the job.
+
+## Examples
+
+- [TikTok Ads scraper on 2scraper.com](https://2scraper.com/scrapers/tiktok-ads-scraper/) — what it collects, requirements and related scrapers on one page.
+- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+<!-- guide link when published -->
+
+Several regions, a named advertiser and every flag are under [Quick start](#quick-start) and `--help`; comparing two runs is `diff_runs.py`.
+
+## Verification
+
+| Date, commit | Check | Conditions | Result |
+|---|---|---|---|
+| 2026-12-03, `fb4bd7a` | [Canary](https://github.com/2scraper/tiktok-ads-scraper/actions/runs/47110273855), dispatched by hand | a bare GitHub runner, no proxy, `TWOCAPTCHA_KEY`, `--max-solves 3`, regions DE, FR and GB | green: **66 ads** (DE 21, FR 21, GB 24), status complete, 2 paid solves; the keyword control was served too |
+| 2026-12-03, `fb4bd7a` | Same run, the Scraping Browser job | a 2Captcha Scraping Browser profile (`country-de`), the same key | first attempt: 2Captcha returned its one answer as unsolvable and the run stopped, exit 3 (a retry within the budget is proposed in #23); a rerun of the job: green, **36 ads**, 1 solve |
+| 2026-12-03, `9b37df1` | Quick start, offline | core requirements only | every flag in the Quick start commands is in `--help`; `.env.example` lists every variable the code reads; `sample_output.json` matches the row schema; `smoke_test.py` and `.github/ci_checks.py --all` pass. The command was **not re-run live** in this pass: its scenario needs a paid key, and the canary above runs it |
+| 2026-12-02 | Captcha solving, all three engines | GitHub runners, no proxy | 8 of 13 answers accepted, about $0.0012 and 16–79 s a solve, one to three solves a run; each engine obtained two cursor pages of ads after a solve |
+| 2026-12-02 | Access | a GitHub runner and a Hetzner server with no proxy, a Scraping Browser profile; headless or headful | every search answered HTTP 200 with an empty body and a captcha — the gate since 2026-11-23 |
+| 2026-09-22 | Access, before the captcha | a Hetzner datacentre address, no credentials | served: HTTP 200, 12 ads; without the `x-ccl-str` header, HTTP 421 |
 
 ## Captchas
 
@@ -98,40 +214,30 @@ request answered HTTP 421 "system busy" with a fresh token, while the
 page's own request was served (2026-12-02). They are copied from the
 request the page really sent.
 
----
+## Why a browser
 
-## Quick start
+`library.tiktok.com` is TikTok's advertising transparency library, run to
+satisfy EU/EEA obligations. Its search endpoint is a plain POST. Measured
+**2026-09-22** from Hetzner, Helsinki, before the captcha of 2026-11-23, it was served to a bare datacentre
+address with no credentials of any kind:
 
-```bash
-git clone https://github.com/2scraper/tiktok-ads-scraper
-cd tiktok-ads-scraper
-python3 -m venv venv
-./venv/bin/pip install -r requirements.txt -r requirements-playwright.txt
-./venv/bin/python -m playwright install chromium
-cp .env.example .env       # then set TWOCAPTCHA_KEY in it (see Captchas)
-./venv/bin/python playwright_scraper.py --region DE
-```
+| request | result |
+|---|---|
+| the browser's headers | HTTP 200, 12 ads |
+| the same, **minus `x-ccl-str`** | **HTTP 421** |
+| `content-type` + `user-agent` + `referer` + `x-ccl-str` only | HTTP 200, 12 ads |
 
-**One clone, one virtualenv.** The four tiktok-* repos share top-level
-module names (`product_parser`, `output_writer`, `playwright_scraper`, …),
-so `pip install .` of two of them into one environment makes the second
-silently replace the first. The commands above never do that — keep it
-that way, and give each repo its own venv.
+So exactly **one header** gates it — and that header is minted by the
+library's own JavaScript. There is no global to read it from, and a plain
+`fetch` issued from inside the page gets 421 too, because the app attaches
+it in its own HTTP client.
 
-Several regions, deeper, both formats:
-
-```bash
-./venv/bin/python playwright_scraper.py --region DE,FR,GB,IT \
-    --pages 10 --days 90 --format both
-```
-
-A named advertiser:
-
-```bash
-./venv/bin/python playwright_scraper.py --region DE --query nike
-```
-
----
+**That makes a browser a prerequisite here, not a fallback** — the reverse
+of tiktok-profile-scraper and tiktok-video-scraper, whose pages are
+server-rendered. The engine
+opens the library, lets it search once, keeps the header it sent, and every
+request after that is a cheap POST. `--transport http` is refused up front
+with that reason rather than failing later on a 421 nobody can interpret.
 
 ## Read this before you trust a page count
 
@@ -167,8 +273,6 @@ you would expect. So every row carries `row_key` (`{region}:{ad_id}`) and
 that is what deduping and diffing join on. Before it existed, a two-region
 run collapsed France's twelve ads to two.
 
----
-
 ## Complete is not exhaustive, and here the gap is enormous
 
 The library reports **17,343,646 ads for Germany alone** and serves
@@ -196,8 +300,6 @@ keeps the ads it got, records each such page under `short_pages`, ends
 with `stop_reason: short_page` and status `partial`, and exits **6**. A
 short last page that brings the count up to the total is the real end of
 the listing, and the run is complete.
-
----
 
 ## What you get
 
@@ -231,8 +333,6 @@ advertising outright — so they may be structurally empty rather than
 sparse. The measurement is recorded in `output_writer.py` so anyone can add
 them back with a better one.
 
----
-
 ## Scope: 33 regions, and the rest of the world is not one of them
 
 ```
@@ -243,8 +343,6 @@ LU LV MT NL NO PL PT RO SE SI SK TR
 `--region US` is refused **with that reason** — it is a real country the
 library does not cover, not a typo. Measured: `region=US` and `region=BR`
 return a body that is not JSON at all, while DE, FR and GB return ads.
-
----
 
 ## Exit codes
 
@@ -289,8 +387,6 @@ An HTTP 421 mid-run is **not** a block: it means the token went stale, and
 the remedy is to mint another, which the run does by re-priming. Rotating
 an exit would spend a proxy budget on the wrong problem.
 
----
-
 ## Configuration
 
 ```bash
@@ -307,8 +403,6 @@ and the distinction matters: a service that fetches a URL cannot mint a
 header for a request it is not making. That is a feature request, not a
 limitation of the product — and the three browser engines do the job.
 
----
-
 ## The weekly canary
 
 `.github/workflows/canary.yml` runs a real scrape every Monday from a bare
@@ -322,11 +416,73 @@ A second job runs the same scrape through a 2Captcha Scraping Browser
 profile from the `TIKTOK_CDP_ENDPOINT` secret, with the same key, and fails
 naming either secret when it is not set.
 
----
+## FAQ
 
-## Guides
+### Does TikTok Ads have a public API?
 
-- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+This repository does not use one. It reads the search endpoint that the Ad
+Library's own page calls, a plain POST that answers only with the
+`x-ccl-str` header the page's JavaScript mints, so each run opens the page
+in a browser first and then sends the search itself. See
+[Why a browser](#why-a-browser).
+
+### Is there a TikTok Ads scraper API?
+
+No hosted API: this is a command-line tool you run yourself, and one command
+writes the rows to JSON or CSV with a `.meta.json` file beside them that
+records whether the run completed. To run it on a schedule, put the
+[Quick start](#quick-start) command in cron or a CI job.
+
+### Do I need a key, a proxy or an account?
+
+A 2Captcha API key, since 2026-11-23: every search has a captcha in front of
+it, and without a key the run exits 3. No proxy and no TikTok account: the
+canary collected 66 ads from a bare GitHub runner with only the key on
+2026-12-03. A solve cost about $0.0012 on 2026-12-02, and `--max-solves`
+caps a run.
+
+### Is it legal to scrape library.tiktok.com?
+
+This is not legal advice. Scraping public pages is permitted in many
+jurisdictions, but TikTok's terms of service, copyright in ad creatives and
+data-protection law differ between countries. The Ad Library is a public
+transparency library and the tool reads it without an account. Keep the
+request rate low and do not collect personal data without a lawful basis.
+
+### Why does TikTok Ads block headless browsers or datacenter IPs?
+
+In the measurements here, neither the address nor headless mode decided
+access. On 2026-09-22
+a bare datacentre address was served; since 2026-11-23 every search meets
+a captcha whatever the client — a GitHub runner, a Hetzner server, a
+Scraping Browser profile, headless or headful (2026-12-02). What refuses a
+plain HTTP client is the `x-ccl-str` header (HTTP 421 without it), which
+only the page's JavaScript mints. An unsolved captcha ends the run as
+exit 3, never 4.
+
+### How do I run the TikTok Ads scraper on a server?
+
+Put `TWOCAPTCHA_KEY` in `.env` and run the [Quick start](#quick-start)
+command (Playwright runs headless by default); no proxy is needed. The weekly canary
+does exactly that on a GitHub runner, capped at `--max-solves 3`. Branch
+on the exit code and on `status` in the `.meta.json`.
+
+### What fields does the scraper return?
+
+One row per ad and region: `ad_id`, `row_key`, `advertiser_name`,
+`region`, `first_shown_at`, `last_shown_at`, `days_shown`,
+`creative_type`, the media URLs, `estimated_audience`, `rejection_info`
+and TikTok's own status values — 26 columns. See
+[What you get](#what-you-get).
+
+### How often does it break when library.tiktok.com changes?
+
+It broke on 2026-11-23, when the captcha appeared in front of every search
+and the page changed its own search request; the engines solve it since
+2026-12-03 (v0.2.1 and earlier do not). Earlier, until v0.1.2, the
+library ignored `--query` because the scraper omitted the search type. The weekly canary runs a real scrape
+from a GitHub runner and through a Scraping Browser profile; fixes are
+recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Related scrapers
 
@@ -347,8 +503,6 @@ All scrapers: [github.com/2scraper](https://github.com/2scraper) · Need another
 python3 smoke_test.py       # the offline suite — no network, no browser needed
 python3 -m pytest
 ```
-
----
 
 ## Licence
 
