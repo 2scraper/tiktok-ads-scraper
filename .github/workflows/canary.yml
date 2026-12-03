@@ -4,22 +4,19 @@
 # Real runs against tiktok.com. tests.yml (deliberately) never touches the
 # site, a credential or a paid product; everything that does is here.
 #
-# WHY THIS CANARY IS NOT GATED ON A SECRET
+# WHY THE ADS JOB NOW NEEDS TWOCAPTCHA_KEY
 # ----------------------------------------
-# A canary that CAN pass without a credential should never be gated on one:
-# a skipped canary is not a tested success (proven on bbb-scraper and
-# rakuten-scraper).
-#
-# This repo is such a case. Its central README claim is that TikTok's
-# EU Ad Library answers a bare datacentre address with no key, no proxy
-# and no account — measured 2026-09-22 from Hetzner Helsinki. The one
-# header that gates it is minted by the library's own page, which is why
-# this canary drives a browser and why a 421 in its output would be a
-# real finding rather than an access condition. A GitHub runner is a bare datacentre address
-# in a different network. So this job runs a real scrape every Monday and
-# is EXPECTED to be green, and if TikTok ever puts that route behind a
-# challenge the badge goes red on the next weekly run and the claim is retested
-# without anyone having to remember to.
+# Until 2026-11-23 TikTok's EU Ad Library answered a bare datacentre
+# address with no key, no proxy and no account, and this job ran with no
+# credential at all. Since then every search is answered with TikTok's 3D
+# shape captcha ("Select 2 objects that are the same shape"): HTTP 200, an
+# empty body and a `bdturing-verify` header — measured 2026-12-02 from a
+# GitHub runner and a Hetzner server, headless or headful, and through a
+# Scraping Browser profile. The scraper solves it with 2Captcha's
+# CoordinatesTask, so this job passes the key and caps every run at three
+# paid solves (--max-solves 3; about $0.0012 each, 2026-12-02). Without the
+# secret the job fails and names it: a skipped canary is not a tested
+# success.
 #
 # Any exit other than 0 (blocked 3, nothing obtained 5, partial 6 —
 # including a listing the site cut short) and any region short of a full
@@ -36,10 +33,19 @@ permissions:
 
 jobs:
   ads:
-    name: a real multi-region ad scrape, with no credentials at all
+    name: a real multi-region ad scrape, solving the shape captcha (TWOCAPTCHA_KEY)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      HAVE_KEY: ${{ secrets.TWOCAPTCHA_KEY != '' }}
     steps:
+      - name: Fail — no TWOCAPTCHA_KEY secret configured
+        if: env.HAVE_KEY != 'true'
+        run: |
+          echo "::error::Missing secret TWOCAPTCHA_KEY — every Ad Library search is answered with a 3D shape captcha (since 2026-11-23), so this job cannot obtain ads without solving it and has tested nothing."
+          echo "Set it with:  gh secret set TWOCAPTCHA_KEY --repo 2scraper/tiktok-ads-scraper"
+          exit 1
+
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -64,6 +70,8 @@ jobs:
       # why a multi-page feature needs a multi-page check.
       - name: Scrape three regions, two cursor pages each
         id: run
+        env:
+          TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
         run: |
           set +e   # GitHub runs `run:` under `bash -e`, and a non-zero exit
                    # would abort the step BEFORE the echo below.
@@ -74,7 +82,7 @@ jobs:
           # says why; PIPESTATUS is the scraper's exit code, not tee's.
           python playwright_scraper.py --region DE,FR,GB --pages 2 \
             --delay 0.3 --format both --out canary_ads --dump-html \
-            2>&1 | tee canary_run.log
+            --max-solves 3 2>&1 | tee canary_run.log
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Assert what the run actually produced
@@ -103,16 +111,20 @@ jobs:
               if dumped and not any(dumped.values()):
                   print("  - every dumped search response is EMPTY (HTTP "
                         "200, 0 bytes): the Ad Library answered this "
-                        "runner with an empty body, the `empty_success` "
-                        "state, which the scraper counts as blocked")
+                        "runner with an empty body, which the scraper "
+                        "counts as blocked")
+              if os.path.exists("canary_run.log"):
+                  for line in open("canary_run.log", errors="replace"):
+                      if "shape captcha" in line.lower():
+                          print("  - " + line.strip())
               sys.exit(1)
 
           meta = json.load(open("canary_ads.meta.json"))
           rows = json.load(open("canary_ads.json"))
           fail = []
 
-          # Exit 5 is a DEFECT here, not an access condition: this canary
-          # uses no credential.
+          # Exit 3 here means the shape captcha was not solved within
+          # --max-solves 3; exit 5 means the content was not obtained.
           if rc != 0:
               fail.append(f"exit {rc}")
           if meta["status"] != "complete":
@@ -233,6 +245,12 @@ jobs:
               fail.append(f"{len(bad_dates)} row(s) have an implausible "
                           f"first_shown_at — milliseconds read as seconds?")
 
+          # Every paid solve is held to the run's cap.
+          spent = meta.get("solves_spent")
+          if spent is None or spent > 3:
+              fail.append(f"solves_spent {spent!r}: the run must record "
+                          f"its paid solves and stay within --max-solves 3")
+
           if fail:
               print("::error::canary FAILED")
               for line in fail:
@@ -241,7 +259,8 @@ jobs:
           shared = len(rows) - len({r["ad_id"] for r in rows})
           print(f"canary OK: {len(rows)} ads across {len(per_region)} "
                 f"regions ({per_region}), {shared} ad(s) running in more "
-                f"than one region, status {meta['status']}")
+                f"than one region, status {meta['status']}, "
+                f"{spent} paid captcha solve(s)")
           PY
 
       # The keyword must FILTER. Audit 2026-09-29: with the wrong
@@ -250,13 +269,15 @@ jobs:
       # negative control, compared with each other rather than against a
       # fixed number, since the totals are a live count.
       - name: A keyword filters, and a nonsense word matches nothing
+        env:
+          TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
         run: |
           set +e
           python playwright_scraper.py --region DE --pages 1 --query nike \
-            --out canary_kw
+            --out canary_kw --max-solves 3
           kw=$?
           python playwright_scraper.py --region DE --pages 1 \
-            --query zzqxjvwkplmq --out canary_none
+            --query zzqxjvwkplmq --out canary_none --max-solves 3
           none=$?
           set -e
           python - "$kw" "$none" <<'PY'
@@ -306,12 +327,9 @@ jobs:
   # for a request it is not making.
 
   # The same scrape through a 2Captcha Scraping Browser profile, beside the
-  # free job above rather than instead of it. Since 2026-11-23 the Ad
-  # Library's search answers HTTP 200 with an empty body from datacentre
-  # addresses — measured 2026-12-02 from a Hetzner server, even for the
-  # page's OWN request, headless or headful, with cookies accepted or not —
-  # and a GitHub runner is one. This job is the measurement from a
-  # non-datacentre exit. The secret is the variable the code reads
+  # ads job above rather than instead of it: the exit is a different
+  # network, and it met the same 3D shape captcha on 2026-12-02, so this job
+  # passes TWOCAPTCHA_KEY too. The secret is the variable the code reads
   # (TIKTOK_CDP_ENDPOINT, an EU country such as country-de); without it the
   # job fails and names it, since a skipped check is not a tested success.
   ads-cdp:
@@ -320,12 +338,19 @@ jobs:
     timeout-minutes: 15
     env:
       HAVE_CDP: ${{ secrets.TIKTOK_CDP_ENDPOINT != '' }}
+      HAVE_KEY: ${{ secrets.TWOCAPTCHA_KEY != '' }}
     steps:
       - name: Fail — no TIKTOK_CDP_ENDPOINT secret configured
         if: env.HAVE_CDP != 'true'
         run: |
           echo "::error::Missing secret TIKTOK_CDP_ENDPOINT — this job cannot reach the Ad Library from a non-datacentre exit and has tested nothing."
           echo "Set it with:  gh secret set TIKTOK_CDP_ENDPOINT --repo 2scraper/tiktok-ads-scraper"
+          exit 1
+
+      - name: Fail — no TWOCAPTCHA_KEY secret configured
+        if: env.HAVE_KEY != 'true'
+        run: |
+          echo "::error::Missing secret TWOCAPTCHA_KEY — the Ad Library answers its search with a 3D shape captcha through the Scraping Browser too (2026-12-02)."
           exit 1
 
       - uses: actions/checkout@v4
@@ -343,78 +368,18 @@ jobs:
 
       # The browser is remote, so no local Chromium is installed. One page
       # per region: a profile allows one live connection, and the cursor is
-      # the free job's to exercise once this route answers again.
-      # Diagnostic, independent of the scraper: open the library the way the
-      # site itself does once a search is chosen (the full query in the URL,
-      # which makes the page send its own /api/v1/search), and print the
-      # status and size of each answer. A clicked Search on the bare page
-      # sent no search request at all on 2026-12-02.
-      - name: "Probe: the page's own search, through the profile, per exit country"
-        if: env.HAVE_CDP == 'true'
-        continue-on-error: true
-        env:
-          TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
-          PROBE_COUNTRIES: ${{ vars.TIKTOK_PROBE_COUNTRIES || 'de fr nl us' }}
-        run: |
-          python - <<'PY'
-          import os, re, time
-          from playwright.sync_api import sync_playwright
-          endpoint = os.environ["TIKTOK_CDP_ENDPOINT"]
-          now = int(time.time() * 1000)
-          start = now - 30 * 86400 * 1000
-          url = (f"https://library.tiktok.com/ads?region=DE&start_time={start}"
-                 f"&end_time={now}&adv_name=&adv_biz_ids=&query_type="
-                 "&sort_type=last_shown_date,desc")
-          for cc in os.environ["PROBE_COUNTRIES"].split():
-              # The exit country is the login's -country-xx- segment; the
-              # endpoint itself is never printed.
-              ep = re.sub(r"-country-[a-z]{2}(?=-|:)", f"-country-{cc}", endpoint, count=1)
-              seen = {"search": [], "captcha_get": 0}
-              try:
-                  with sync_playwright() as pw:
-                      browser = pw.chromium.connect_over_cdp(ep, timeout=60000)
-                      ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-                      page = ctx.new_page()
-                      def on_resp(r):
-                          if "/api/v1/search" in r.url:
-                              try:
-                                  n = len(r.body())
-                              except Exception:  # noqa: BLE001
-                                  n = -1
-                              gate = r.headers.get("bdturing-verify", "")
-                              sub = re.search(r'"subtype":"([^"]*)"', gate)
-                              seen["search"].append((r.status, n, sub.group(1) if sub else "-"))
-                          if "captcha/get" in r.url:
-                              seen["captcha_get"] += 1
-                      page.on("response", on_resp)
-                      page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_timeout(15000)
-                      body = page.inner_text("body")
-                      prompt = "same shape" in body or "Select" in body and "objects" in body
-                      total = re.search(r"Total ads:\s*([\d,]+)", body)
-                      page.screenshot(path=f"probe_{cc}.png")
-                      browser.close()
-                  print(f"exit {cc}: search {seen['search'] or 'none'}; "
-                        f"captcha/get calls {seen['captcha_get']}; "
-                        f"shape prompt on page {prompt}; "
-                        f"Total ads {total.group(1) if total else '?'}")
-              except Exception as exc:  # noqa: BLE001
-                  # A rewritten endpoint is not the secret GitHub masks:
-                  # strip any userinfo from the message before printing it.
-                  msg = re.sub(r"//[^@/\s]+@", "//***@", str(exc).splitlines()[0])
-                  print(f"exit {cc}: could not run ({type(exc).__name__}: {msg[:160]})")
-          PY
-
+      # the ads job's to exercise.
       - name: Scrape three regions through the Scraping Browser
         if: env.HAVE_CDP == 'true'
         id: run
         env:
           TIKTOK_CDP_ENDPOINT: ${{ secrets.TIKTOK_CDP_ENDPOINT }}
+          TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
         run: |
           set +e
           python playwright_scraper.py --region DE,FR,GB --pages 1 \
             --delay 0.3 --format json --out canary_cdp --dump-html \
-            2>&1 | tee canary_cdp_run.log
+            --max-solves 3 2>&1 | tee canary_cdp_run.log
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Require ads from every region
@@ -433,6 +398,9 @@ jobs:
               if dumped and not any(dumped.values()):
                   print("  - every search response is EMPTY (HTTP 200, 0 "
                         "bytes), through the Scraping Browser too")
+              for line in open("canary_cdp_run.log", errors="replace"):
+                  if "shape captcha" in line.lower():
+                      print("  - " + line.strip())
               sys.exit(1)
           meta = json.load(open("canary_cdp.meta.json"))
           rows = json.load(open("canary_cdp.json"))
@@ -465,5 +433,4 @@ jobs:
             canary_cdp.json
             canary_cdp.meta.json
             canary_cdp_ads_*.json
-            probe_*.png
           retention-days: 7

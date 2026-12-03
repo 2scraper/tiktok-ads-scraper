@@ -8,6 +8,11 @@ a default changes in one, the note leads with it.
 
 ## [Unreleased]
 
+### Added
+
+- **The engines solve TikTok's 3D shape captcha, which has stood in front of every Ad Library search since 2026-11-23.** The search answers HTTP 200 with an empty body and a `bdturing-verify` header (`"subtype":"3d"`), and the page asks to "Select 2 objects that are the same shape" — measured 2026-12-02 from a GitHub runner and a Hetzner server with no proxy, and through a Scraping Browser profile. With a 2Captcha key (`--twocaptcha-key` / `TWOCAPTCHA_KEY`) and `--solve-captcha when-blocked` (the default), all three engines send the image to 2Captcha's `CoordinatesTask`, click the answer in the page, report a refused answer with `reportIncorrect` and answer the new image, then open the search again and continue the run. Measured 2026-12-02 on GitHub runners: 8 of 13 answers accepted, $0.0012 and 16–79 s a solve, one to three solves a run; each engine obtained two cursor pages of ads after a solve.
+- **`--max-solves N`** (default 6): paid captcha solves for the whole run. Every solve, on every page and in every token mint, is drawn from it; a page may use at most 3 of them. The sidecar records `solves_spent` and `max_solves`.
+
 ### Fixed
 
 - **A proxy's or Scraping Browser endpoint's login is no longer printed in logs.** The credential masker replaced the password with `***` but kept the login, which names the 2Captcha account (and, for a Scraping Browser endpoint, the profile). Logged URLs now read `***:***@host:port`. Seen 2026-12-02 in this family's public CI logs.
@@ -22,6 +27,16 @@ a default changes in one, the note leads with it.
 
 ### Changed
 
+- **A search answered with the shape captcha is its own state, `shape_captcha`, instead of `empty_success`.**
+  > Behaviour change: without a key, with `--solve-captcha never`, or once `--max-solves` is spent, the run still exits **3** (blocked; **6** if ads were already saved), and now logs that the 3D shape captcha is in the way and why it was not solved. Before, the same response read as an empty refusal with nothing to solve.
+- **The token is minted from the library opened with the whole search in its address** (`/ads?region=…&start_time=…&end_time=…&sort_type=last_shown_date,desc`), and read from the page's own search request. On 2026-12-02 a clicked Search on the bare `/ads?region=DE` page sent no search request at all.
+- **The search request carries the page's own client parameters** (`aid`, `app_name`, `screen_width`, `screen_height`, `browser_language`, `browser_name`, `browser_platform`), copied from the request the page sent, and sorts by `last_shown_date,desc` as the page now does (it was `create_time,desc`).
+  > Behaviour change: the order of ads within a region follows when an ad was last shown rather than when it was created. Measured 2026-12-02 after a solved captcha, with a fresh token: the previous request shape answered HTTP 421 "system busy", while the page's own request was served twelve ads; with the parameters, page 2 by the `search_id` cursor was served in all three engines.
+- **Playwright over `--cdp-endpoint` sends the search from inside the remote page** instead of through `context.request`, which runs on the local machine. Measured 2026-12-02: the captcha was solved in the Scraping Browser page, and every search sent afterwards through `context.request` answered HTTP 421 (the run exited 5). Not yet verified live: the endpoint refused every connection afterwards with HTTP 500. pyppeteer already fetched in the page; Selenium cannot attach to a remote endpoint.
+- **After an accepted solve the page is given 3 s to settle before the search is opened again, and an open cut short by the page's own navigation (`net::ERR_ABORTED`, "interrupted by another navigation") is opened again, up to 3 times, without buying another solve.** Seen 2026-12-02 in the canary: the re-open 0.2 s after "Verification complete" was aborted by the page's post-verification reset, no search was sent, and the run exited 5 with the captcha already paid for.
+- The search window is computed once per run, so the page opened to mint the token and every request after it ask about the same window.
+- CI only: the canary's scrape job passes the `TWOCAPTCHA_KEY` secret, caps each run at `--max-solves 3`, fails naming the secret when it is missing, and asserts the run recorded its solves within the cap. The Scraping Browser job passes the key as well; its diagnostic probe step is removed.
+- Docs: the README's access sections (Requirements, Captchas, Exit codes, the canary), `.env.example`, `CONTRIBUTING.md` and `--help` no longer say the library needs no key.
 - CI only: the canary has a second job that runs the same scrape through a 2Captcha Scraping Browser profile from the `TIKTOK_CDP_ENDPOINT` repository secret, and fails naming the secret when it is not set. The free job is unchanged. Since 2026-11-23 the Ad Library's search answers datacentre addresses with an empty body (measured 2026-12-02 from a Hetzner server, even for the page's own request), so the free job alone cannot tell a site change from an address refusal.
 - CI only: a canary run that writes no output now fails with its exit code, the scraper's own "why each region stopped" line and, when every dumped search response is empty, a note that the Ad Library answered with an empty body. It used to stop on a `FileNotFoundError` for the missing sidecar (2026-11-23 and 2026-11-30), which said nothing about the cause. The run's log is kept as `canary_run.log` in the artifact.
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.

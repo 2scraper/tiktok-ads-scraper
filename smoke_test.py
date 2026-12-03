@@ -360,7 +360,7 @@ def _fault_args(engine, **overrides):
                 proxy_rotate="per-run", fingerprint=False, twocaptcha_key=None,
                 fp_tags=None, fp_country=None, headless=True, captcha_api="v2",
                 min_score=0.3, category=None, allow_empty=False, format="json",
-                proxy_block_retries=1, transport="browser")
+                proxy_block_retries=1, transport="browser", max_solves=6)
     base.update(overrides)
     return types.SimpleNamespace(**base)
 
@@ -708,7 +708,7 @@ def check_a_browser_is_a_prerequisite_and_says_so():
               "TOKEN_HEADER" in src,
               "spelling it twice is how two call sites come to disagree")
         check("%s mints the token by watching the app's own request"
-              % module, "capture_search_token" in src)
+              % module, "def open_search" in src)
     readme = open(os.path.join(HERE, "README.md"), encoding="utf-8").read()
     check("the README says a browser is required here",
           "421" in readme and "x-ccl-str" in readme,
@@ -1621,23 +1621,47 @@ def check_every_solve_is_counted_against_the_budget():
               source.count("def _handle_captcha_in_browser") == 1,
               "the HTTP transport has no page to inject a token into, so "
               "the split is what keeps that answer in one place")
-        check("%s calls the solver from two places, as designed" % module,
-              calls == 2, "found %d call site(s)" % calls)
-        check("%s creates exactly one budget per attempt loop" % module,
-              source.count("budget = SolveBudget()") == 1,
-              "%d budget object(s)" % source.count("budget = SolveBudget()"))
+        # Three: before classification, after it, and in `_prime_session`
+        # when the library's own search is answered with the 3D shape
+        # captcha (2026-12-02) — the one place its dialog exists.
+        check("%s calls the solver from three places, as designed" % module,
+              calls == 3, "found %d call site(s)" % calls)
+        # Every budget object draws on the run's `--max-solves`: one per
+        # attempt loop, and one for a mint outside any loop.
+        drawn = source.count("SolveBudget(run=page_flow.run_budget(args))")
+        check("%s creates its budgets from the run's budget" % module,
+              drawn == 2 and source.count("SolveBudget(") == drawn,
+              "%d drawn, %d constructed" % (drawn,
+                                            source.count("SolveBudget(")))
         check("%s never counts a spend by hand" % module,
               "solves_bought" not in source,
               "a hand-rolled counter is the thing SolveBudget replaces")
 
-    # The object itself: the spend is counted inside, and the second
-    # attempt is refused.
-    budget = page_flow.SolveBudget()
+    # The object itself: the spend is counted inside, and the next one past
+    # the limit is refused.
+    budget = page_flow.SolveBudget(1)
     equal("the first spend is allowed", budget.spend(), True)
     equal("the second is not", budget.spend(), False)
     equal("and the count is kept by the object", budget.spent, 1)
     check("may_spend agrees with spend", not budget.may_spend())
     equal("a zero budget buys nothing", page_flow.SolveBudget(0).spend(), False)
+
+    # A page budget draws on the run's: `--max-solves` caps the whole run
+    # however many pages each had left.
+    run = page_flow.SolveBudget(2)
+    first, second = (page_flow.SolveBudget(3, run=run),
+                     page_flow.SolveBudget(3, run=run))
+    equal("page 1 may buy", first.spend(), True)
+    equal("page 2 may buy", second.spend(), True)
+    equal("...and page 1 may not buy a third for the run",
+          first.spend(), False)
+    equal("the run counted both", run.spent, 2)
+    check("a spent run budget refuses every page", not second.may_spend())
+    args = types.SimpleNamespace(max_solves=0)
+    check("--max-solves 0 buys nothing",
+          not page_flow.SolveBudget(run=page_flow.run_budget(args)).spend())
+    check("the run budget is made once per run",
+          page_flow.run_budget(args) is page_flow.run_budget(args))
 
     # And a solver call must sit behind it, not beside it.
     for module in ENGINES:
@@ -1655,8 +1679,28 @@ def check_every_solve_is_counted_against_the_budget():
         check("%s checks the budget before paying" % module,
               handler.index("budget.spend()") < handler.index("solve_recaptcha("),
               "the solver is reached before the budget is charged")
+        shape = source[source.index("def _solve_shape_in_browser"):]
+        shape = shape[:shape.index("\n\n\n")]
+        check("%s hands the shape solver the page's budget" % module,
+              "args.twocaptcha_key, budget)" in shape
+              and shape.index("budget.may_spend()")
+              < shape.index("solve_shape_captcha("))
 
-    equal("at most one purchase per page", page_flow.SOLVES_PER_PAGE, 1)
+    # The shape solver buys inside a loop (a refused answer loads a new
+    # image), so the guard must sit inside that loop, before the purchase.
+    import captcha_solver
+    source = inspect.getsource(captcha_solver.solve_shape_captcha)
+    check("solve_shape_captcha spends the budget before every createTask",
+          source.count("create_task(") == 1
+          and source.index("budget.spend()") < source.index("create_task("))
+    module_source = inspect.getsource(captcha_solver)
+    equal("createTask for a shape is bought from one place only",
+          module_source.count("= create_task("), 1)
+
+    # Three a page, because a refused shape answer is a NEW image (8 of 13
+    # accepted, 2026-12-02): one would end about two runs in five at their
+    # first refusal. The run's cap is what limits money.
+    equal("at most three purchases per page", page_flow.SOLVES_PER_PAGE, 3)
 
 
 def check_a_dead_proxy_is_reported_as_a_proxy_failure():
@@ -2409,10 +2453,11 @@ def check_a_token_that_cannot_be_minted_is_a_transport_failure():
     page = types.SimpleNamespace(
         on=lambda *a: None, remove_listener=lambda *a: None,
         locator=lambda sel: types.SimpleNamespace(all=lambda: []),
-        wait_for_timeout=wait)
+        goto=lambda *a, **k: None, wait_for_timeout=wait)
     session = engine._BrowserSession(None, None, page, None, "", None)
     try:
-        session.capture_search_token("/search", "x-ccl-str")
+        session.open_search("https://library.tiktok.com/ads?region=DE",
+                            "/search", "x-ccl-str")
         raised = None
     except Exception as exc:                           # noqa: BLE001
         raised = exc
@@ -3322,6 +3367,625 @@ def check_allow_empty_writes_only_a_genuine_empty_result():
     import output_writer as O
     for label, got, want in _allow_empty_contract(O, O.Advertisement):
         equal(label, got, want)
+
+
+# ---------------------------------------------------------------------------
+# TikTok's 3D shape captcha (since 2026-11-23)
+# ---------------------------------------------------------------------------
+
+# The header as the search answered it on 2026-12-02 (GitHub runner, Hetzner
+# and a local Chromium alike), with the per-challenge `detail` blob replaced.
+# The body was EMPTY: HTTP 200, content-length 0.
+SHAPE_GATE = ('{"code":"10000","from":"","type":"verify","version":"",'
+              '"region":"sg","subtype":"3d","ui_type":"",'
+              '"detail":"REDACTED"}')
+SHAPE_HEADERS = {"Bdturing-Verify": SHAPE_GATE,
+                 "access-control-expose-headers":
+                     "x-tt-traceflag,x-tt-logid, Content-Type,"
+                     "Bdturing-Verify,x-vc-bdturing-parameters"}
+# The page's own search request, as it was sent on 2026-12-02.
+PAGE_SEARCH_URL = (
+    "https://library.tiktok.com/api/v1/search?aid=841120&app_name=ccl"
+    "&screen_width=1366&screen_height=900&browser_language=en-US"
+    "&browser_name=Chrome+Headless&browser_platform=Linux+x86_64"
+    "&region=DE&type=1&start_time=1793652812&end_time=1796244812")
+PAGE_SEARCH_BODY = ('{"query":"","query_type":"","adv_biz_ids":"",'
+                    '"order":"last_shown_date,desc","offset":0,'
+                    '"search_id":"","limit":12,"ad_type":0,"ad_status":1,'
+                    '"ages":["all"],"ad_reach":["all"],"gender":"ALL"}')
+# A 1x1 PNG, a WebP header, for the solver's own image checks.
+TINY_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02(\x00\x00\x01X"
+            b"\x08\x02\x00\x00\x00" + b"\x00" * 32)
+TINY_WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 24
+
+
+def check_the_shape_captcha_is_its_own_state():
+    """An empty 200 WITH the verify header is a captcha, not `empty_success`.
+
+    Until this state existed the run counted it blocked and exited 3 with
+    nothing to try; the header says there IS something to solve.
+    """
+    P = product_parser
+    equal("an empty 200 with the 3d header is the shape captcha",
+          P.detect_page_state(b"", 200, "u", SHAPE_HEADERS),
+          P.STATE_SHAPE_CAPTCHA)
+    equal("...through page_flow.classify too",
+          page_flow.classify(b"", 200, "u", headers=SHAPE_HEADERS),
+          P.STATE_SHAPE_CAPTCHA)
+    equal("...and as the text a transport hands back",
+          P.detect_page_state("", 200, "u", SHAPE_HEADERS),
+          P.STATE_SHAPE_CAPTCHA)
+    equal("the second header name alone is enough",
+          P.detect_page_state(b"", 200, "u",
+                              {"x-vc-bdturing-parameters": SHAPE_GATE}),
+          P.STATE_SHAPE_CAPTCHA)
+    equal("the same empty 200 WITHOUT the header is still empty_success",
+          P.detect_page_state(b"", 200, "u", {}), P.STATE_EMPTY_SUCCESS)
+    equal("...and a caller that passes no headers gets the old verdict",
+          P.detect_page_state(b"", 200, "u"), P.STATE_EMPTY_SUCCESS)
+    other = SHAPE_GATE.replace('"3d"', '"slide"')
+    equal("another verify subtype is a challenge this repo does not solve",
+          P.detect_page_state(b"", 200, "u", {"bdturing-verify": other}),
+          P.STATE_CHALLENGE)
+    equal("served ads are content, whatever else the headers carry",
+          P.detect_page_state(payload("de_page1"), 200, "u",
+                              {"content-type": "application/json"}),
+          P.STATE_CONTENT)
+    policy = page_flow.STATE_POLICY[P.STATE_SHAPE_CAPTCHA]
+    equal("the shape captcha is worth a solve, counts as blocked, is retried "
+          "and is never parsed",
+          (policy["solve"], policy["blocked"], policy["retry"],
+           policy["parse"]), (True, True, True, False))
+    check("empty_success still buys nothing",
+          not page_flow.should_solve(P.STATE_EMPTY_SUCCESS))
+
+
+def check_the_shape_solver_request_and_image_handling():
+    """CoordinatesTask's request shape, and the image rules it is held to.
+
+    The image's own `src` is WebP, which createTask refuses
+    (ERROR_IMAGE_TYPE_NOT_SUPPORTED, 2026-12-02); the page converts it to
+    PNG, and a WebP that reached the solver anyway is refused BEFORE a
+    request is made.
+    """
+    import base64
+    import captcha_solver as C
+    equal("PNG is recognised", C.image_kind(TINY_PNG), "png")
+    equal("...and its size read from the header", C.image_size(TINY_PNG),
+          (552, 344))
+    equal("WebP is recognised", C.image_kind(TINY_WEBP), "webp")
+    equal("a data URL decodes",
+          C.decode_data_url("data:image/png;base64,"
+                            + base64.b64encode(TINY_PNG).decode()), TINY_PNG)
+    equal("anything else decodes to nothing", C.decode_data_url("nope"), b"")
+
+    task = C.coordinates_task(TINY_PNG, "Select 2 objects that are the same "
+                                        "shape:")
+    equal("task type", task["type"], "CoordinatesTask")
+    equal("exactly two clicks", (task["minClicks"], task["maxClicks"]),
+          (2, 2))
+    equal("the body is the image, base64",
+          base64.b64decode(task["body"]), TINY_PNG)
+    check("the comment carries the page's prompt and the hint",
+          task["comment"].startswith("Select 2 objects that are the same "
+                                     "shape. ")
+          and C.SHAPE_CAPTCHA_HINT in task["comment"], task["comment"])
+    check("no prompt still sends an instruction",
+          C.shape_comment("").startswith(C.SHAPE_CAPTCHA_DEFAULT_PROMPT))
+    for label, image in (("WebP", TINY_WEBP), ("an unknown format", b"xx"),
+                         ("an image over 600 kB",
+                          TINY_PNG + b"\x00" * (600 * 1024))):
+        try:
+            C.coordinates_task(image)
+            refused = False
+        except C.CaptchaUnsolvable:
+            refused = True
+        check("%s is refused before anything is bought" % label, refused)
+
+    # Image pixels to the shown element: 552x344 natural, 340x212 on a
+    # 1366x900 viewport (2026-12-02).
+    box = {"x": 513, "y": 356, "width": 340, "height": 212}
+    equal("a point maps by shown size / image size",
+          C.scale_points([{"x": 276, "y": 172}, {"x": 0, "y": 0}],
+                         (552, 344), box),
+          [(683.0, 462.0), (513.0, 356.0)])
+    equal("malformed points are dropped",
+          C.scale_points([{"x": "a"}, {}], (552, 344), box), [])
+
+    # The wire: createTask, getTaskResult and reportIncorrect, as posted.
+    posted = []
+
+    class Answer:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    answers = {"createTask": {"errorId": 0, "taskId": 77},
+               "getTaskResult": {"errorId": 0, "status": "ready",
+                                 "cost": "0.0012", "solution": {
+                                     "coordinates": [{"x": 1, "y": 2}]}},
+               "reportIncorrect": {"errorId": 0, "status": "success"}}
+
+    def post(url, json=None, timeout=None):
+        posted.append((url, json))
+        return Answer(answers[url.rsplit("/", 1)[1]])
+
+    saved = C.requests.post
+    C.requests.post = post
+    try:
+        task_id = C.create_task("k", task)
+        result = C.wait_for_solution("k", task_id, sleep=lambda s: None)
+        reported = C.report_incorrect("k", task_id)
+    finally:
+        C.requests.post = saved
+    equal("createTask goes to the v2 API with the key and the task",
+          posted[0], ("https://api.2captcha.com/createTask",
+                      {"clientKey": "k", "task": task}))
+    equal("getTaskResult asks for that task",
+          posted[1], ("https://api.2captcha.com/getTaskResult",
+                      {"clientKey": "k", "taskId": 77}))
+    equal("the coordinates come back as the API gave them",
+          result["solution"]["coordinates"], [{"x": 1, "y": 2}])
+    equal("reportIncorrect names the task",
+          posted[2], ("https://api.2captcha.com/reportIncorrect",
+                      {"clientKey": "k", "taskId": 77}))
+    check("...and reports success", reported)
+
+
+class _ShapePage:
+    """A page whose dialog answers like the real one: a refused answer loads
+    a new image, an accepted one closes the dialog."""
+
+    def __init__(self, verdicts):
+        import base64
+        self.verdicts = list(verdicts)
+        self.image = 1
+        self.open = True
+        self.clicks = []
+        self.png = ("data:image/png;base64,"
+                    + base64.b64encode(TINY_PNG).decode())
+
+    def evaluate(self, js, arg=None):
+        import captcha_solver as C
+        if js == C.SHAPE_CAPTCHA_IMAGE_JS:
+            return {"png": self.png, "width": 552, "height": 344}
+        if not self.open:
+            return None
+        return {"src": "img%d" % self.image, "prompt": "Select 2 objects "
+                "that are the same shape:", "natural": [552, 344],
+                "box": {"x": 513, "y": 356, "width": 340, "height": 212},
+                "confirm": {"x": 800, "y": 600}}
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+        if (x, y) == (800, 600):
+            if self.verdicts.pop(0):
+                self.open = False
+            else:
+                self.image += 1
+
+
+def check_every_shape_solve_is_bought_through_the_budget():
+    """Each image is one purchase, and the budget is asked before each.
+
+    A refused answer loads a NEW image, so one dialog can cost several
+    solves; the loop is where a budget that is only checked once would
+    leak (5 of 13 answers were refused on 2026-12-02).
+    """
+    import captcha_solver as C
+    bought, reported = [], []
+    saved = (C.create_task, C.wait_for_solution, C.report_incorrect)
+    C.create_task = lambda key, task: bought.append(task) or len(bought)
+    C.wait_for_solution = lambda key, tid, **kw: {
+        "status": "ready", "cost": "0.0012",
+        "solution": {"coordinates": [{"x": 100, "y": 100},
+                                     {"x": 400, "y": 250}]}}
+    C.report_incorrect = lambda key, tid: reported.append(tid) or True
+    try:
+        page = _ShapePage([False, True])
+        budget = page_flow.SolveBudget(3, run=page_flow.SolveBudget(6))
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        budget, sleep=lambda s: None)
+        equal("refused, then accepted: solved", outcome, C.SHAPE_SOLVED)
+        equal("...two images bought", len(bought), 2)
+        equal("...both counted, on the page and the run",
+              (budget.spent, budget.run.spent), (2, 2))
+        equal("...the refused one reported incorrect", reported, [1])
+        equal("...two points and Confirm, twice", len(page.clicks), 6)
+        check("...clicked inside the shown image",
+              all(513 <= x <= 853 and 356 <= y <= 568
+                  for x, y in page.clicks if (x, y) != (800, 600)))
+
+        bought.clear()
+        page = _ShapePage([False, False, False])
+        budget = page_flow.SolveBudget(3, run=page_flow.SolveBudget(2))
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        budget, sleep=lambda s: None)
+        equal("every answer refused: stops at the RUN's cap",
+              (outcome, len(bought)), (C.SHAPE_BUDGET_SPENT, 2))
+
+        bought.clear()
+        page = _ShapePage([])
+        page.open = False
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        page_flow.SolveBudget(),
+                                        sleep=lambda s: None,
+                                        appear_timeout=0)
+        equal("no dialog: nothing bought", (outcome, len(bought)),
+              (C.SHAPE_ABSENT, 0))
+
+        page = _ShapePage([True])
+        page.png = "data:image/webp;base64,"
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        page_flow.SolveBudget(),
+                                        sleep=lambda s: None)
+        equal("an unreadable image: failed, nothing bought",
+              (outcome, len(bought)), (C.SHAPE_FAILED, 0))
+    finally:
+        C.create_task, C.wait_for_solution, C.report_incorrect = saved
+
+
+class _ShapeSession:
+    """An engine session whose page meets the shape captcha first."""
+
+    proxy_url = None
+
+    def __init__(self, opens, posts=()):
+        self.opens = list(opens)
+        self.posts = list(posts)
+        self.opened = []
+        self.posted = []
+        self.last_headers = {}
+
+    def open_search(self, url, path_fragment, header):
+        self.opened.append(url)
+        return self.opens.pop(0) if self.opens else {}
+
+    def post_json(self, url, headers, body):
+        self.posted.append((url, headers.get("x-ccl-str")))
+        status, body_, self.last_headers = self.posts.pop(0)
+        return status, body_
+
+    url = ""
+
+    def content(self):
+        return ""
+
+    def evaluate(self, js, arg=None):
+        return None
+
+    def click_at(self, x, y):
+        pass
+
+    def close(self):
+        pass
+
+
+def _gated(token="tok-gated"):
+    return {"nav_status": 200, "token": token, "status": 200,
+            "headers": dict(SHAPE_HEADERS),
+            "request": {"url": PAGE_SEARCH_URL, "body": PAGE_SEARCH_BODY}}
+
+
+def _served(token="tok-fresh"):
+    return {"nav_status": 200, "token": token, "status": 200,
+            "headers": {"content-type": "application/json"},
+            "request": {"url": PAGE_SEARCH_URL, "body": PAGE_SEARCH_BODY}}
+
+
+def _fake_solver(engine, solved=True):
+    import captcha_solver as C
+    calls = []
+
+    def solve(evaluate, click, key, budget):
+        calls.append(key)
+        if not budget.spend():
+            return C.SHAPE_BUDGET_SPENT
+        return C.SHAPE_SOLVED if solved else C.SHAPE_FAILED
+    return calls, solve
+
+
+def check_a_solved_shape_captcha_reopens_the_search():
+    """After "Verification complete" the page's own retried search got HTTP
+    421 and its form reset; opening the same full-query address again was
+    served (2026-12-02). So a solve is followed by a second open, and the
+    token is the one THAT search carried — not the gated one."""
+    P = product_parser
+    url = P.library_url("DE", 1793652812, 1796244812)
+    check("the page is opened with the whole search in its address",
+          url.startswith("https://library.tiktok.com/ads?region=DE&")
+          and "start_time=1793652812000" in url
+          and "sort_type=last_shown_date,desc" in url, url)
+    for name in ENGINES:
+        engine = _import_engine(name)
+        if engine is None:
+            skip(name, "engine library absent")
+            continue
+        calls, solve = _fake_solver(engine)
+        saved = engine.solve_shape_captcha
+        engine.solve_shape_captcha = solve
+        try:
+            # The mint: gated, solved, opened again, served.
+            args = _fault_args(engine, twocaptcha_key="k",
+                               solve_captcha="when-blocked")
+            session = _ShapeSession([_gated(), _served()])
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                engine._prime_session(session, args, url)
+            equal("%s: the search is opened again after the solve" % name,
+                  session.opened, [url, url])
+            equal("%s: ...and its token is the fresh one" % name,
+                  session.search_token, "tok-fresh")
+            equal("%s: ...one solve, counted against --max-solves" % name,
+                  (len(calls), page_flow.run_budget(args).spent), (1, 1))
+
+            # Mid-run: OUR request meets the captcha; the policy solves it in
+            # the page and asks again — with --retries 0, because a solve
+            # is not a retry.
+            calls.clear()
+            args = _fault_args(engine, twocaptcha_key="k", retries=0,
+                               solve_captcha="when-blocked")
+            session = _ShapeSession(
+                [_gated(), _served("tok-after")],
+                [(200, "", dict(SHAPE_HEADERS)),
+                 (200, payload("de_page1"), {})])
+            session.search_token = "tok-start"
+            session.search_request = {"url": PAGE_SEARCH_URL}
+            box = {"session": session, "prime_url": url}
+            with redirect_stdout(buf), redirect_stderr(buf):
+                status, body, state, blocked = engine._fetch_with_policy(
+                    box, None, args, None,
+                    P.search_url("DE", 1793652812, 1796244812),
+                    P.search_body(), "DE page 1")
+            equal("%s: our request answered with the captcha ends served"
+                  % name, (state, blocked), (P.STATE_CONTENT, False))
+            equal("%s: ...one solve bought" % name, len(calls), 1)
+            equal("%s: ...the retry carries the fresh token" % name,
+                  [t for _, t in session.posted], ["tok-start", "tok-after"])
+            check("%s: ...and the page's client parameters"
+                  % name, all("aid=841120" in u and "app_name=ccl" in u
+                              for u, _ in session.posted), str(session.posted))
+
+            # The solve fails: the page ends blocked, not empty.
+            failed_calls, failing = _fake_solver(engine, solved=False)
+            engine.solve_shape_captcha = failing
+            args = _fault_args(engine, twocaptcha_key="k", retries=0,
+                               solve_captcha="when-blocked")
+            session = _ShapeSession([_gated()],
+                                    [(200, "", dict(SHAPE_HEADERS))])
+            session.search_token = "tok-start"
+            box = {"session": session, "prime_url": url}
+            with redirect_stdout(buf), redirect_stderr(buf):
+                status, body, state, blocked = engine._fetch_with_policy(
+                    box, None, args, None,
+                    P.search_url("DE", 1793652812, 1796244812),
+                    P.search_body(), "DE page 1")
+            equal("%s: an unsolved captcha ends the page blocked" % name,
+                  (state, blocked), (P.STATE_SHAPE_CAPTCHA, True))
+        finally:
+            engine.solve_shape_captcha = saved
+
+
+def check_a_shape_captcha_that_cannot_be_solved_is_exit_3():
+    """No key, `--solve-captcha never`, or `--max-solves 0`: exit 3 with the
+    captcha named — never exit 5 ("not obtained") and never a purchase."""
+    import logging
+    for name in ENGINES:
+        engine = _import_engine(name)
+        if engine is None:
+            skip(name, "engine library absent")
+            continue
+        calls, solve = _fake_solver(engine)
+        saved = (engine._driver_context, engine._open_session,
+                 engine.solve_shape_captcha)
+        engine._driver_context = _NullContext
+        engine.solve_shape_captcha = solve
+        try:
+            for label, overrides, said in (
+                    ("no key", dict(twocaptcha_key=None),
+                     "no 2Captcha key is configured"),
+                    ("--solve-captcha never",
+                     dict(twocaptcha_key="k", solve_captcha="never"),
+                     "--solve-captcha is never"),
+                    ("--max-solves 0", dict(twocaptcha_key="k", max_solves=0),
+                     "solve budget is spent")):
+                engine._open_session = (
+                    lambda pw, args, pool: _ShapeSession([_gated()]))
+                log = io.StringIO()
+                handler = logging.StreamHandler(log)
+                engine.logger.addHandler(handler)
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        base = dict(solve_captcha="when-blocked",
+                                    out=os.path.join(tmp, "o"))
+                        base.update(overrides)
+                        args = _fault_args(engine, **base)
+                        buf = io.StringIO()
+                        with redirect_stdout(buf), redirect_stderr(buf):
+                            rc = engine.scrape(args)
+                        written = os.path.exists(os.path.join(tmp, "o.json"))
+                finally:
+                    engine.logger.removeHandler(handler)
+                equal("%s, %s: exit 3 (blocked)" % (name, label), rc,
+                      output_writer.EXIT_BLOCKED)
+                check("%s, %s: the log names the captcha and why"
+                      % (name, label),
+                      "3D shape captcha" in log.getvalue()
+                      and said in log.getvalue(), log.getvalue()[-300:])
+                check("%s, %s: no rows written" % (name, label), not written)
+            equal("%s: nothing was bought on any of them" % name, calls, [])
+        finally:
+            (engine._driver_context, engine._open_session,
+             engine.solve_shape_captcha) = saved
+
+
+def check_the_page_client_parameters_ride_along():
+    """After a solve, this repo's own request (region, type and window only)
+    got HTTP 421 "system busy" while the page's own URL and body were served
+    twelve ads (2026-12-02). The page's client parameters are copied from
+    the request it really made, in its order; ours win on the four we set."""
+    P = product_parser
+    ours = P.search_url("FR", 1, 2)
+    got = P.with_client_params(ours, {"url": PAGE_SEARCH_URL})
+    equal("the page's parameters first, then ours",
+          got, "https://library.tiktok.com/api/v1/search?aid=841120"
+               "&app_name=ccl&screen_width=1366&screen_height=900"
+               "&browser_language=en-US&browser_name=Chrome+Headless"
+               "&browser_platform=Linux+x86_64&region=FR&type=1"
+               "&start_time=1&end_time=2")
+    equal("no page request leaves the URL alone",
+          P.with_client_params(ours, None), ours)
+    equal("the first page's body is the page's own, byte for byte",
+          json.dumps(P.search_body(), separators=(",", ":")),
+          PAGE_SEARCH_BODY)
+
+
+def check_a_remote_playwright_browser_searches_from_inside_the_page():
+    """Over `--cdp-endpoint`, `context.request` leaves from THIS machine,
+    not from the Scraping Browser's exit, and after the shape captcha was
+    solved in the remote page every search it sent answered HTTP 421
+    (2026-12-02). A remote session posts from inside the page instead."""
+    engine = _import_engine("playwright_scraper")
+    if engine is None:
+        skip("playwright_scraper", "engine library absent")
+        return
+    source = inspect.getsource(engine._connect_remote)
+    check("the remote session is built to fetch in the page",
+          "fetch_in_page=True" in source)
+    sent = []
+
+    def evaluate(js, spec=None):
+        sent.append((js, spec))
+        return {"status": 200, "text": "",
+                "headers": {"bdturing-verify": SHAPE_GATE,
+                            "x-vc-bdturing-parameters": None}}
+
+    page = types.SimpleNamespace(evaluate=evaluate)
+    context = types.SimpleNamespace()          # no `.request` to fall back on
+    session = engine._BrowserSession(None, context, page, None, "", None,
+                                     owns_context=False, fetch_in_page=True)
+    status, body = session.post_json("https://library.tiktok.com/api/v1/"
+                                     "search?region=DE", {"x-ccl-str": "t"},
+                                     {"query": ""})
+    equal("the in-page post returns the status and the empty body",
+          (status, body), (200, ""))
+    equal("...with the verify header kept for the classifier",
+          session.last_headers, {"bdturing-verify": SHAPE_GATE})
+    equal("...so the answer reads as the shape captcha",
+          product_parser.detect_page_state(body, status, "u",
+                                           session.last_headers),
+          product_parser.STATE_SHAPE_CAPTCHA)
+    check("...and the request went through the page's fetch",
+          sent and sent[0][0] == engine._FETCH_JS
+          and sent[0][1]["method"] == "POST"
+          and json.loads(sent[0][1]["body"]) == {"query": ""})
+
+
+def check_an_aborted_reopen_after_a_solve_is_opened_again():
+    """After "Verification complete" the page resets itself, and the canary's
+    re-open 0.2 s later failed with `net::ERR_ABORTED`: no search was sent,
+    the mint failed and the run exited 5 with the captcha paid for
+    (2026-12-02). An interrupted navigation is opened again, a bounded
+    number of times, and never buys another solve."""
+    P = product_parser
+    check("Playwright's wording is an interrupted navigation",
+          page_flow.navigation_interrupted(
+              "Page.goto: net::ERR_ABORTED at https://library.tiktok.com/ads"))
+    check("...and its 'interrupted by another navigation'",
+          page_flow.navigation_interrupted(
+              'Navigation to "u" is interrupted by another navigation to "v"'))
+    check("...and chromedriver's", page_flow.navigation_interrupted(
+        "unknown error: net::ERR_ABORTED"))
+    check("a dead proxy is not", not page_flow.navigation_interrupted(
+        "net::ERR_PROXY_CONNECTION_FAILED"))
+    check("nothing is not", not page_flow.navigation_interrupted(None))
+    aborted = {"nav_error": "Page.goto: net::ERR_ABORTED at "
+                            "https://library.tiktok.com/ads?region=DE"}
+    url = P.library_url("DE", 1793652812, 1796244812)
+    saved_delays = (page_flow.SETTLE_AFTER_SOLVE_S, page_flow.REOPEN_DELAY_S)
+    page_flow.SETTLE_AFTER_SOLVE_S = page_flow.REOPEN_DELAY_S = 0
+    try:
+        for name in ENGINES:
+            engine = _import_engine(name)
+            if engine is None:
+                skip(name, "engine library absent")
+                continue
+            calls, solve = _fake_solver(engine)
+            saved = engine.solve_shape_captcha
+            engine.solve_shape_captcha = solve
+            buf = io.StringIO()
+            try:
+                args = _fault_args(engine, twocaptcha_key="k",
+                                   solve_captcha="when-blocked")
+                session = _ShapeSession([_gated(), dict(aborted), _served()])
+                try:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        engine._prime_session(session, args, url)
+                    raised = None
+                except Exception as exc:               # noqa: BLE001
+                    raised = exc
+                check("%s: an aborted re-open after a solve still mints"
+                      % name, raised is None, repr(raised))
+                equal("%s: ...from the next open" % name,
+                      getattr(session, "search_token", None), "tok-fresh")
+                equal("%s: ...three opens, one solve" % name,
+                      (len(session.opened), len(calls)), (3, 1))
+
+                # Bounded: aborted every time ends as a failed mint, with
+                # no second solve.
+                calls.clear()
+                session = _ShapeSession([_gated()] + [dict(aborted)] * 10)
+                try:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        engine._prime_session(session, args, url)
+                    raised = None
+                except Exception as exc:               # noqa: BLE001
+                    raised = exc
+                check("%s: an open aborted every time is a failed mint"
+                      % name, isinstance(raised, engine._TransportError)
+                      and not isinstance(raised, engine._CaptchaBlocked),
+                      repr(raised))
+                equal("%s: ...after %d re-opens, still one solve"
+                      % (name, page_flow.REOPEN_RETRIES),
+                      (len(session.opened), len(calls)),
+                      (2 + page_flow.REOPEN_RETRIES, 1))
+            finally:
+                engine.solve_shape_captcha = saved
+    finally:
+        page_flow.SETTLE_AFTER_SOLVE_S, page_flow.REOPEN_DELAY_S = saved_delays
+
+    # Playwright's own open_search: a goto that raises ERR_ABORTED returns
+    # at once with the error recorded, instead of waiting out 45 s for a
+    # search that never left.
+    engine = _import_engine("playwright_scraper")
+    if engine is None:
+        return
+    err = engine.DriverError[0]("Page.goto: net::ERR_ABORTED at " + url)
+
+    def goto(*a, **k):
+        raise err
+
+    def wait(ms):
+        raise AssertionError("waited for a search after an aborted goto")
+
+    page = types.SimpleNamespace(on=lambda *a: None,
+                                 remove_listener=lambda *a: None,
+                                 goto=goto, wait_for_timeout=wait)
+    session = engine._BrowserSession(None, None, page, None, "", None)
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf), redirect_stderr(buf):
+            seen = session.open_search(url, "/api/v1/search", "x-ccl-str")
+    except Exception as exc:                           # noqa: BLE001
+        seen = {"raised": repr(exc)}
+    check("playwright_scraper: an aborted goto is reported, not waited out",
+          page_flow.navigation_interrupted(seen.get("nav_error"))
+          and "token" not in seen, repr(seen))
 
 
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")

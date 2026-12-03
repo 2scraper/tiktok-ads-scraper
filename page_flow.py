@@ -12,15 +12,18 @@ Selenium's `execute_script` takes a function BODY with an explicit
 module that carried a snippet would acquire one driver's dialect. What the
 engines share here is a NAME for an operation and a decision about it.
 
-TikTok answers a request six ways
----------------------------------
-and five of them want a different response, which is why this module
+TikTok answers a request in several ways
+----------------------------------------
+and most of them want a different response, which is why this module
 exists on this site at all:
 
     content            a search response with ads in it
     no_ads             the query was answered and matched nothing
     token_rejected     HTTP 421 — the x-ccl-str header was missing or stale
     empty_success      HTTP 200, content-length 0 — a REFUSAL
+    shape_captcha      HTTP 200, content-length 0, plus a `bdturing-verify`
+                       header of subtype `3d`: the 3D shape captcha, which
+                       IS solvable (every search since 2026-11-23)
     challenge          the slide-puzzle interstitial
     error              an HTTP status the site gave us
     parse_error        a page the site served that we failed to read — OUR bug
@@ -47,7 +50,8 @@ from typing import Callable, Optional
 
 from product_parser import (STATE_CHALLENGE, STATE_CONTENT,
                             STATE_EMPTY_SUCCESS, STATE_ERROR, STATE_NO_ADS,
-                            STATE_PARSE_ERROR, STATE_TOKEN_REJECTED,
+                            STATE_PARSE_ERROR, STATE_SHAPE_CAPTCHA,
+                            STATE_TOKEN_REJECTED,
                             STATE_UNKNOWN, STATE_WAF_CHALLENGE,
                             detect_page_state)
 
@@ -117,7 +121,7 @@ def wait_for_count(count: Callable[[str], int], selector: str, minimum: int,
 
 
 def classify(html, status: Optional[int] = None, url: str = "",
-             mode: str = "ads") -> str:
+             mode: str = "ads", headers=None) -> str:
     """Name what TikTok answered with. See product_parser.detect_page_state.
 
     The argument ORDER is the contract: every caller writes
@@ -134,7 +138,7 @@ def classify(html, status: Optional[int] = None, url: str = "",
     has to guess from a body that may not exist — which, on this site, is
     literally the case: the refusal that matters here HAS no body.
     """
-    return detect_page_state(html, status, url)
+    return detect_page_state(html, status, url, headers)
 
 
 STATE_POLICY = {
@@ -163,6 +167,15 @@ STATE_POLICY = {
     # a solver to solve and paying for one would be buying a request the
     # API will reject (detected != paying).
     STATE_EMPTY_SUCCESS: {"retry": True, "solve": False, "blocked": True,
+                          "parse": False},
+    # HTTP 200, an empty body and a `bdturing-verify` header of subtype
+    # `3d`: the "Select 2 objects that are the same shape" dialog. `solve`
+    # is True — a 2Captcha CoordinatesTask answers it (8 of 13 answers
+    # accepted, 2026-12-02) — and the engines solve it in the page, where the dialog
+    # is, then open the search again. `blocked` is True so a run that could
+    # not solve it (no key, `--solve-captcha never`, the budget spent)
+    # reports exit 3, or 6 with rows, rather than an empty region.
+    STATE_SHAPE_CAPTCHA: {"retry": True, "solve": True, "blocked": True,
                           "parse": False},
     # The slide-puzzle interstitial. `solve` is False: this repo implements
     # no solver for ByteDance's puzzle, so a solve on this state would be a
@@ -234,7 +247,7 @@ BLOCK_RETRIES_WITHOUT_POOL = 1
 # The solve budget
 # ---------------------------------------------------------------------------
 #
-# One paid solve per page. This constant has
+# A page's paid-solve allowance. This constant has
 # read like an enforced limit in every repo in this family and was not one:
 # every engine calls the captcha handler TWICE per attempt — once before
 # the response is classified, so a challenge is cleared before anything is
@@ -242,35 +255,94 @@ BLOCK_RETRIES_WITHOUT_POOL = 1
 # — and only the second call was counted. Measured from an address where a
 # challenge rendered on every fetch, one page bought THREE solves.
 #
-# So the budget is not a number engines are trusted to respect. It is a
-# function both call sites go through, and `smoke_test.py` asserts that the
+# So the budget is not a number engines are trusted to respect. It is an
+# object every call site goes through, and `smoke_test.py` asserts that the
 # number of call sites equals the number of guards equals the number of
 # increments.
-SOLVES_PER_PAGE = 1
+#
+# THREE per page, not one, because of what a refusal is on this site. A
+# refused answer to the 3D shape captcha loads a NEW image — a new
+# challenge, not the same one bought twice — and 8 of 13 answers were
+# accepted on 2026-12-02. At one per page, roughly two runs in five would
+# end at their first refusal.
+SOLVES_PER_PAGE = 3
+
+# The whole run's allowance, `--max-solves`. The per-page budget stops one
+# page buying without end; this one is the money limit, and every page
+# budget draws on it.
+DEFAULT_MAX_SOLVES = 6
 
 
 class SolveBudget:
-    """One page's paid-solve allowance, shared by both call sites.
+    """A paid-solve allowance, shared by every call site that can buy.
 
-    `spend()` returns True at most SOLVES_PER_PAGE times and counts the
-    spend itself, so neither caller can forget to.
+    `spend()` returns True at most `limit` times and counts the spend
+    itself, so no caller can forget to. Given a `run` budget, a spend also
+    draws on it and is refused once the run's allowance is gone — which is
+    how `--max-solves` caps a whole run while each page keeps its own cap.
     """
 
-    def __init__(self, limit: int = SOLVES_PER_PAGE):
+    def __init__(self, limit: int = SOLVES_PER_PAGE,
+                 run: Optional["SolveBudget"] = None):
         self.limit = max(0, int(limit))
         self.spent = 0
+        self.run = run
 
     def may_spend(self) -> bool:
-        return self.spent < self.limit
+        return (self.spent < self.limit
+                and (self.run is None or self.run.may_spend()))
 
     def spend(self) -> bool:
         if not self.may_spend():
+            return False
+        if self.run is not None and not self.run.spend():
             return False
         self.spent += 1
         return True
 
     def __repr__(self) -> str:                # pragma: no cover - debugging
-        return f"SolveBudget(spent={self.spent}/{self.limit})"
+        run = f", run {self.run.spent}/{self.run.limit}" if self.run else ""
+        return f"SolveBudget(spent={self.spent}/{self.limit}{run})"
+
+
+# ---------------------------------------------------------------------------
+# Re-opening the search after a solve
+# ---------------------------------------------------------------------------
+#
+# After "Verification complete" the page retries its own search (HTTP 421)
+# and resets its form, which navigates. Opening the search again at that
+# moment can lose the race: measured 2026-12-02 in the canary, the re-open
+# 0.2 s after an accepted solve failed with `net::ERR_ABORTED`, no search was
+# sent, and the run exited 5 with the captcha already paid for. So the page
+# is given a moment first, and an INTERRUPTED navigation is opened again
+# rather than read as a failed mint. Neither buys a solve.
+SETTLE_AFTER_SOLVE_S = 3.0
+REOPEN_RETRIES = 3
+REOPEN_DELAY_S = 2.0
+
+# How each driver words "this navigation was cut short by another one".
+_INTERRUPTED_MARKERS = ("err_aborted", "interrupted by another navigation",
+                        "navigation interrupted", "frame was detached")
+
+
+def navigation_interrupted(error) -> bool:
+    """True for a navigation aborted by the page's own, a transient failure.
+
+    Playwright: `net::ERR_ABORTED`, "interrupted by another navigation";
+    pyppeteer: `net::ERR_ABORTED at <url>`, "frame was detached"; Selenium
+    (chromedriver): `unknown error: net::ERR_ABORTED`.
+    """
+    text = str(error or "").lower()
+    return bool(text) and any(m in text for m in _INTERRUPTED_MARKERS)
+
+
+def run_budget(args) -> SolveBudget:
+    """The run's `--max-solves` budget, created once and kept on `args`."""
+    budget = getattr(args, "_run_solves", None)
+    if budget is None:
+        budget = SolveBudget(getattr(args, "max_solves", DEFAULT_MAX_SOLVES))
+        args._run_solves = budget
+    return budget
 
 
 # ---------------------------------------------------------------------------

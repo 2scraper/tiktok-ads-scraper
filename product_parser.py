@@ -52,6 +52,7 @@ import base64
 import json
 import logging
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -122,10 +123,60 @@ def search_url(region: str, start_time: int, end_time: int,
             f"&end_time={int(end_time)}")
 
 
+# The parameters `search_url` itself sets; everything else on the page's own
+# search request is the client describing itself.
+_SEARCH_PARAMS = ("region", "type", "start_time", "end_time")
+
+
+def with_client_params(url: str, page_request: Any) -> str:
+    """`url` with the client parameters the page's own search carried.
+
+    Measured 2026-12-02, after a solved captcha, with the page's fresh
+    `x-ccl-str`: this repo's own request (`region`, `type` and the window
+    only) answered HTTP 421 "system busy", while the page's own URL and body
+    answered HTTP 200 with twelve ads. The page now sends `aid`, `app_name`,
+    `screen_width`, `screen_height`, `browser_language`, `browser_name` and
+    `browser_platform` first, so they are copied, in the page's order, from
+    the request the page really made — not invented here.
+    """
+    page_url = (page_request or {}).get("url") if isinstance(
+        page_request, dict) else None
+    if not page_url:
+        return url
+    base, _, query = url.partition("?")
+    own = parse_qsl(query, keep_blank_values=True)
+    names = {k for k, _ in own}
+    client = [(k, v) for k, v in parse_qsl(urlsplit(page_url).query,
+                                           keep_blank_values=True)
+              if k not in names and k not in _SEARCH_PARAMS]
+    return f"{base}?{urlencode(client + own)}"
+
+
+def library_url(region: str, start_time: int, end_time: int) -> str:
+    """The library page with a whole search in its address, times in SECONDS.
+
+    The page only searches by itself when opened this way. Measured
+    2026-12-02: a clicked Search on bare `/ads?region=DE` sent no search
+    request at all, while this URL made the page send its own
+    `/api/v1/search` — the request whose `x-ccl-str` the engines keep, and
+    the one TikTok answers with its captcha challenge. The page takes the
+    window in milliseconds.
+    """
+    return (f"{UI_URL}?region={normalise_region(region)}"
+            f"&start_time={int(start_time) * 1000}"
+            f"&end_time={int(end_time) * 1000}"
+            "&adv_name=&adv_biz_ids=&query_type="
+            "&sort_type=last_shown_date,desc")
+
+
 def search_body(query: str = "", cursor: str = "",
-                order: str = "create_time,desc") -> Dict[str, Any]:
+                order: str = "last_shown_date,desc") -> Dict[str, Any]:
     """The POST body, with the two decoy parameters set the way the UI
     sets them and NOT relied upon.
+
+    `order` is what the library's own page sends (measured 2026-12-02; it
+    sent `create_time,desc` when this repo was built): with it, the first
+    page's body is byte-for-byte the page's own.
 
     `offset` is sent because the endpoint expects the shape, and is left
     at 0 because it does nothing — see the module docstring. `limit` is
@@ -383,11 +434,50 @@ STATE_NO_ADS = "no_ads"
 # neither a retry at the same exit nor a rotation will do it.
 STATE_TOKEN_REJECTED = "token_rejected"
 STATE_EMPTY_SUCCESS = "empty_success"
+# HTTP 200, an empty body and `bdturing-verify: {"type":"verify",
+# "subtype":"3d",...}`: TikTok's "Select 2 objects that are the same shape"
+# captcha. Seen on every search since 2026-11-23 (measured 2026-12-02 from a
+# GitHub runner, a Hetzner server and a Scraping Browser profile). Its own
+# state, because unlike `empty_success` there is something to solve.
+STATE_SHAPE_CAPTCHA = "shape_captcha"
 STATE_CHALLENGE = "challenge"
 STATE_WAF_CHALLENGE = "waf_challenge"
 STATE_ERROR = "error"
 STATE_PARSE_ERROR = "parse_error"
 STATE_UNKNOWN = "unknown"
+
+
+# The response headers that carry TikTok's verify challenge. Both are listed
+# in `access-control-expose-headers`, so an in-page `fetch` can read them.
+VERIFY_HEADERS = ("bdturing-verify", "x-vc-bdturing-parameters")
+
+
+def verify_challenge(headers: Any) -> Optional[Dict[str, Any]]:
+    """The verify challenge a response's headers announce, or None.
+
+    `{"type": "verify", "subtype": "3d", ...}` as measured; a header that is
+    present but not JSON still counts as a challenge, with its subtype
+    unknown.
+    """
+    if not headers:
+        return None
+    try:
+        items = dict(headers).items()
+    except (TypeError, ValueError):
+        return None
+    lowered = {str(k).lower(): v for k, v in items}
+    for name in VERIFY_HEADERS:
+        raw = lowered.get(name)
+        if not raw:
+            continue
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return {"type": "verify", "subtype": None}
+        if isinstance(value, dict):
+            return value
+        return {"type": "verify", "subtype": None}
+    return None
 
 
 def challenge_markers_present(html: Any) -> List[str]:
@@ -464,7 +554,7 @@ def judge_envelope(payload: Dict[str, Any]) -> str:
 
 
 def detect_page_state(html: Any, status: Optional[int] = None,
-                      url: str = "") -> str:
+                      url: str = "", headers: Any = None) -> str:
     """Name what the library answered with.
 
     Accepts a parsed object as well as bytes or text, because the engines'
@@ -483,6 +573,17 @@ def detect_page_state(html: Any, status: Optional[int] = None,
     # A status can arrive as a STRING (some transports report "200"), and
     # comparing it with an int would crash here, so it is coerced first.
     status = _coerce_status(status)
+    # The verify header outranks the body: the challenge arrives as HTTP 200
+    # with NO body, which read alone is `empty_success` — a refusal with
+    # nothing to solve. `headers` is optional so a caller without them
+    # still gets the body's verdict.
+    gate = verify_challenge(headers)
+    if gate is not None and gate.get("type", "verify") == "verify":
+        if gate.get("subtype") == "3d":
+            return STATE_SHAPE_CAPTCHA
+        # Another verify subtype (a slide puzzle, say): a challenge this
+        # repository does not solve.
+        return STATE_CHALLENGE
     # A parsed object from `post_json`: judged directly, because turning
     # it back into text to re-parse it would be the same guess twice.
     if isinstance(html, (dict, list)):
