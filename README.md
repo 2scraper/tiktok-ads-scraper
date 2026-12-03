@@ -8,7 +8,7 @@
 [![engines](https://img.shields.io/badge/engines-Playwright%20%7C%20Selenium%20%7C%20pyppeteer%20%7C%20CDP-informational)](#quick-start)
 [![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen)](#requirements)
 
-**TikTok ads scraper** — an open-source (MIT) Python tool that reads the TikTok Ad Library, TikTok's EU ad library at library.tiktok.com and writes each ad's advertiser, creatives and media URLs, first and last shown dates and TikTok's audience bucket, across 33 regions, to JSON or CSV. It needs no account and no proxy. One header minted by the library's own JavaScript gates the search, so a browser is a prerequisite, and since 2026-11-23 the search is also behind a 3D shape captcha, which the engines solve through a 2Captcha API key (measured 2026-12-02). Use it to build a dataset of ads by region or advertiser, or compare two runs with `diff_runs.py`.
+**TikTok ads scraper** — an open-source (MIT) Python tool that reads the TikTok Ad Library, TikTok's EU ad library at library.tiktok.com and writes each ad's advertiser, creatives and media URLs, first and last shown dates and TikTok's audience bucket, across 33 regions, to JSON or CSV. It needs no account and no proxy. One header minted by the library's own JavaScript gates the search, so a browser is a prerequisite, and since 2026-11-23 the search is also behind a captcha, which the engines solve through a 2Captcha API key (measured 2026-12-02). Use it to build a dataset of ads by region or advertiser, or compare two runs with `diff_runs.py`.
 
 Extract advertisements from **TikTok's EU Ad Library** — the advertiser,
 the creatives, the dates an ad ran, TikTok's own audience bucket, and the
@@ -23,7 +23,7 @@ for the search's captcha (since 2026-11-23).
 
 - One browser engine: Playwright (recommended), Selenium or pyppeteer.
 - **A 2Captcha API key** (`TWOCAPTCHA_KEY`), since 2026-11-23: every search
-  is answered with TikTok's 3D shape captcha, and the engines solve it — see
+  has a captcha in front of it, and the engines solve it — see
   [Captchas](#captchas). Without a key the run exits `3` (blocked).
 - No TikTok account and no proxy. Through a 2Captcha Scraping Browser API
   profile (`--cdp-endpoint`) the same captcha appeared and was solved on
@@ -59,15 +59,14 @@ with that reason rather than failing later on a 421 nobody can interpret.
 
 ## Captchas
 
-**Since 2026-11-23 the Ad Library answers every search with TikTok's 3D
-shape captcha.** Measured 2026-12-02 from a GitHub runner and a Hetzner
+**Since 2026-11-23 the Ad Library puts a captcha in front of the search.**
+Measured 2026-12-02 from a GitHub runner and a Hetzner
 server with no proxy, and through a Scraping Browser profile; headless or
 headful; with cookies accepted or declined. The search answers HTTP 200 with
-an **empty body** and a `bdturing-verify` header
-(`{"type":"verify","subtype":"3d",...}`), and the page opens a dialog:
-*"Select 2 objects that are the same shape"*.
+an **empty body** and a `bdturing-verify` header, and the page opens a
+captcha dialog.
 
-The engines name that state `shape_captcha` (it used to read as an empty
+The engines report that state as a captcha (it used to read as an empty
 refusal) and, with a key and `--solve-captcha when-blocked` (the default),
 solve it in the page:
 
@@ -254,7 +253,7 @@ return a body that is not JSON at all, while DE, FR and GB return ads.
 | 0 | ok |
 | 1 | crash |
 | 2 | bad usage |
-| 3 | blocked — including TikTok's 3D shape captcha left unsolved: no key, `--solve-captcha never`, `--max-solves` spent, or every answer refused |
+| 3 | blocked — including the search's captcha left unsolved: no key, `--solve-captcha never`, `--max-solves` spent, or every answer refused |
 | 4 | zero ads — including "the query matched nothing", which is a real answer (the library says `total: 0`) |
 | 5 | the content was never obtained — including a response that states ads exist (`total` above zero or `has_more` true) and carries none |
 | 6 | partial — including a region whose listing was cut short (fewer than twelve ads on a page while the stated total says more remain) |
@@ -314,7 +313,7 @@ limitation of the product — and the three browser engines do the job.
 
 `.github/workflows/canary.yml` runs a real scrape every Monday from a bare
 GitHub runner with no proxy, and is expected green. Since 2026-11-23 that
-runner meets the shape captcha too, so the job passes the
+runner meets the captcha too, so the job passes the
 `TWOCAPTCHA_KEY` repository secret and caps each run at three paid solves
 (`--max-solves 3`); without the secret it fails and names it. It asserts
 that the run recorded its solves and stayed within the cap.
@@ -357,6 +356,6 @@ MIT. See `LICENSE`.
 
 Captcha solving, the Scraping Browser API, proxies and fingerprints are
 four separately-billed [2Captcha](https://2captcha.com) products behind one
-key. This repo uses captcha solving for the search's 3D shape captcha
+key. This repo uses captcha solving for the captcha in front of the search
 (since 2026-11-23); the Scraping Browser API, proxies and fingerprints are
 optional.

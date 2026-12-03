@@ -1607,9 +1607,9 @@ def parse_args(argv: Optional[List[str]] = None):
     p.add_argument("--captcha-api", choices=("v1", "v2"), default="v2")
     p.add_argument("--solve-captcha", choices=("never", "when-blocked", "always"),
                    default="when-blocked",
-                   help="when-blocked (default) solves the library's 3D "
-                        "shape captcha when its search is answered with "
-                        "one; never reports that as blocked (exit 3).")
+                   help="when-blocked (default) solves the captcha in "
+                        "front of the library's search when it appears; "
+                        "never reports that as blocked (exit 3).")
     p.add_argument("--max-solves", type=page_flow.non_negative_int,
                    default=page_flow.DEFAULT_MAX_SOLVES,
                    help="Paid captcha solves for the whole run (default "
