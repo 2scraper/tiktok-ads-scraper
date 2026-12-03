@@ -3609,6 +3609,46 @@ def check_every_shape_solve_is_bought_through_the_budget():
         equal("every answer refused: stops at the RUN's cap",
               (outcome, len(bought)), (C.SHAPE_BUDGET_SPENT, 2))
 
+        # "Unsolvable" from 2Captcha is one worker's verdict on one answer;
+        # the dialog is still open, so the next purchase is still allowed.
+        bought.clear()
+        answers = [RuntimeError("getTaskResult failed: "
+                                "ERROR_CAPTCHA_UNSOLVABLE"), None]
+        def wait(key, tid, **kw):
+            nxt = answers.pop(0)
+            if nxt:
+                raise nxt
+            return {"status": "ready", "cost": "0.0012",
+                    "solution": {"coordinates": [{"x": 100, "y": 100},
+                                                 {"x": 400, "y": 250}]}}
+        C.wait_for_solution = wait
+        page = _ShapePage([True])
+        budget = page_flow.SolveBudget(3, run=page_flow.SolveBudget(6))
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        budget, sleep=lambda s: None)
+        equal("unsolvable, then accepted: solved on the second purchase",
+              (outcome, len(bought), budget.run.spent), (C.SHAPE_SOLVED, 2, 2))
+
+        bought.clear()
+        C.wait_for_solution = lambda key, tid, **kw: (_ for _ in ()).throw(
+            RuntimeError("getTaskResult failed: ERROR_CAPTCHA_UNSOLVABLE"))
+        page = _ShapePage([])
+        budget = page_flow.SolveBudget(3, run=page_flow.SolveBudget(6))
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        budget, sleep=lambda s: None)
+        equal("always unsolvable: stops at the PAGE's cap",
+              (outcome, len(bought)), (C.SHAPE_BUDGET_SPENT, 3))
+
+        bought.clear()
+        C.wait_for_solution = lambda key, tid, **kw: (_ for _ in ()).throw(
+            RuntimeError("getTaskResult failed: ERROR_ZERO_BALANCE"))
+        page = _ShapePage([])
+        outcome = C.solve_shape_captcha(page.evaluate, page.click, "k",
+                                        page_flow.SolveBudget(3),
+                                        sleep=lambda s: None)
+        equal("any other solver error: failed after one purchase",
+              (outcome, len(bought)), (C.SHAPE_FAILED, 1))
+
         bought.clear()
         page = _ShapePage([])
         page.open = False

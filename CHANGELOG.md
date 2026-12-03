@@ -15,6 +15,7 @@ a default changes in one, the note leads with it.
 
 ### Fixed
 
+- **A captcha answer that 2Captcha returns as unsolvable no longer ends the search's solve.** The dialog is still open, so the engines buy another answer while the page's and the run's `--max-solves` allow, instead of reporting the run as blocked after one purchase. Seen 2026-12-03 in the Scraping Browser canary: one `ERROR_CAPTCHA_UNSOLVABLE` ended the run with exit 3 and two of its three solves unspent. Any other solver error still stops the solve.
 - **A proxy's or Scraping Browser endpoint's login is no longer printed in logs.** The credential masker replaced the password with `***` but kept the login, which names the 2Captcha account (and, for a Scraping Browser endpoint, the profile). Logged URLs now read `***:***@host:port`. Seen 2026-12-02 in this family's public CI logs.
 - **A Scraping Browser that refuses the connection no longer ends the run as a crash, and its login is no longer printed.**
   > Behaviour change: a run whose browser cannot start — a remote profile answering `profile_locked` or a 500 on the connection — now exits **5** (`stop_reason: browser_start_failed`, nothing written) instead of **1** (uncaught exception), in the Playwright and pyppeteer engines.
