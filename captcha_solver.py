@@ -1434,6 +1434,12 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
         except Exception as exc:                       # noqa: BLE001
             logger.warning("Shape captcha solve %d failed: %s", attempt,
                            _redact(exc))
+            # A worker's "unsolvable" is about this answer, not the page:
+            # the dialog is still open, so ask again while the budget allows
+            # (2026-12-03: one such answer ended a canary run with 2 of its
+            # 3 solves unspent).
+            if "ERROR_CAPTCHA_UNSOLVABLE" in str(exc):
+                continue
             return SHAPE_FAILED
         points = (result.get("solution") or {}).get("coordinates") or []
         logger.info("Shape captcha solve %d: %d point(s) in %.0fs, cost %s.",
