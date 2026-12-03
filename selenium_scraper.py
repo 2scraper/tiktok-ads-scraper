@@ -637,15 +637,14 @@ def _prime_session(session, args, url: str,
                                    seen.get("headers"))
                  if "status" in seen else None)
         if state == STATE_SHAPE_CAPTCHA:
-            logger.warning("TikTok answered the library's own search with "
-                           "its 3D shape captcha (\"Select 2 objects that "
-                           "are the same shape\").")
+            logger.warning("TikTok put a captcha in front of the library's "
+                           "own search.")
             # Each captcha round either buys a solve or ends the loop, so
             # the budget bounds it; the +1 bounds a dialog never shown.
             rounds += 1
             if rounds > budget.limit + 1:
-                raise _CaptchaBlocked("TikTok's 3D shape captcha kept "
-                                      "coming back; the run is blocked.")
+                raise _CaptchaBlocked("The captcha in front of the search "
+                                      "kept coming back; the run is blocked.")
             session.shape_captcha = True
             # Third call site, same budget.
             if handle_captcha_if_present(session, args, budget):
@@ -655,7 +654,7 @@ def _prime_session(session, args, url: str,
                 time.sleep(page_flow.SETTLE_AFTER_SOLVE_S)
                 continue
             raise _CaptchaBlocked(
-                "TikTok's 3D shape captcha was not solved, so no search "
+                "The captcha in front of the search was not solved, so no search "
                 "can be made: the run is blocked.")
         token = seen.get("token")
         if (not token and reopens < page_flow.REOPEN_RETRIES
@@ -721,7 +720,7 @@ def _handle_captcha_in_browser(session, args,
     session.shape_captcha = False
     if args.solve_captcha == "never":
         if shape:
-            logger.error("TikTok's 3D shape captcha is in the way and "
+            logger.error("A captcha in front of the search is in the way and "
                          "--solve-captcha is never: not solving it, so the "
                          "run reports it as blocked (exit 3).")
         return False
@@ -790,14 +789,14 @@ def _solve_shape_in_browser(session, args, budget: SolveBudget) -> bool:
     `solve_shape_captcha`; the budget draws on the run's `--max-solves`.
     """
     if not args.twocaptcha_key:
-        logger.error("TikTok's 3D shape captcha (\"Select 2 objects that are "
-                     "the same shape\") is in the way and no 2Captcha key is "
+        logger.error("A captcha in front of the search is in the way and no "
+                     "2Captcha key is "
                      "configured (--twocaptcha-key or TWOCAPTCHA_KEY), so it "
                      "cannot be solved. The run reports it as blocked "
                      "(exit 3).")
         return False
     if not budget.may_spend():
-        logger.error("TikTok's 3D shape captcha is in the way and the solve "
+        logger.error("A captcha in front of the search is in the way and the solve "
                      "budget is spent (%d this page, --max-solves %d this "
                      "run): not buying another.", budget.limit,
                      page_flow.run_budget(args).limit)
@@ -807,10 +806,10 @@ def _solve_shape_in_browser(session, args, budget: SolveBudget) -> bool:
     if outcome == SHAPE_SOLVED:
         return True
     if outcome == SHAPE_ABSENT:
-        logger.warning("The search announced the shape captcha, but no "
+        logger.warning("The search announced a captcha, but no "
                        "dialog appeared on the page; nothing was bought.")
     else:
-        logger.error("TikTok's 3D shape captcha was not solved (%s).",
+        logger.error("The captcha in front of the search was not solved (%s).",
                      outcome)
     return False
 
@@ -936,7 +935,7 @@ def _fetch_with_policy(session_box: Dict[str, Any], pw, args,
             # library's own search is opened again, solved there, and the
             # token re-minted. Our own request carries no dialog to answer.
             blocked_seen = True
-            logger.warning("%s: TikTok answered with its 3D shape captcha; "
+            logger.warning("%s: TikTok answered with a captcha in front of the search; "
                            "opening the library's search to solve it.", label)
             spent = budget.spent
             try:
@@ -1468,7 +1467,7 @@ def parse_args(argv: Optional[List[str]] = None):
         description="Scrape TikTok's EU Ad Library — advertisers, creatives "
                     "and the dates an ad ran, from the transparency "
                     "endpoint TikTok serves without an account. Since "
-                    "2026-11-23 its search is behind a 3D shape captcha, "
+                    "2026-11-23 its search is behind a captcha, "
                     "solved with a 2Captcha key (TWOCAPTCHA_KEY).")
     p.add_argument("--url", default=None,
                    help="A region code, or a comma-separated list of them. "
@@ -1533,7 +1532,7 @@ def parse_args(argv: Optional[List[str]] = None):
     p.add_argument("--twocaptcha-key", default=None,
                    help="2Captcha API key. Also read from TWOCAPTCHA_KEY. "
                         "Since 2026-11-23 the library answers its search "
-                        "with a 3D shape captcha; with a key it is solved "
+                        "with a captcha in front of it; with a key it is solved "
                         "(2Captcha CoordinatesTask), without one the run "
                         "exits 3.")
     p.add_argument("--captcha-api", choices=("v1", "v2"), default="v2")

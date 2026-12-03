@@ -3855,8 +3855,14 @@ def check_a_shape_captcha_that_cannot_be_solved_is_exit_3():
                       output_writer.EXIT_BLOCKED)
                 check("%s, %s: the log names the captcha and why"
                       % (name, label),
-                      "3D shape captcha" in log.getvalue()
+                      "captcha in front of the search" in log.getvalue()
                       and said in log.getvalue(), log.getvalue()[-300:])
+                # Log text stays neutral: no captcha type, no task text.
+                check("%s, %s: the log does not name the captcha's type"
+                      % (name, label),
+                      not any(w in log.getvalue().lower()
+                              for w in ("3d", "shape captcha", "select 2")),
+                      log.getvalue()[-300:])
                 check("%s, %s: no rows written" % (name, label), not written)
             equal("%s: nothing was bought on any of them" % name, calls, [])
         finally:

@@ -1409,20 +1409,20 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
     while True:
         attempt += 1
         if not budget.may_spend():
-            logger.warning("The shape captcha is still open and the solve "
+            logger.warning("The captcha is still open and the solve "
                            "budget is spent (%r): not buying another.", budget)
             return SHAPE_BUDGET_SPENT
         shot = evaluate(SHAPE_CAPTCHA_IMAGE_JS) or {}
         image = decode_data_url(shot.get("png"))
         if not image:
-            logger.warning("Could not read the shape captcha's image as PNG "
+            logger.warning("Could not read the captcha's image as PNG "
                            "(%s); nothing was bought.",
                            shot.get("error") or "no image")
             return SHAPE_FAILED
         try:
             task = coordinates_task(image, state.get("prompt"))
         except CaptchaUnsolvable as exc:
-            logger.warning("Shape captcha not sent: %s", exc)
+            logger.warning("Captcha not sent: %s", exc)
             return SHAPE_FAILED
         if not budget.spend():
             return SHAPE_BUDGET_SPENT
@@ -1432,7 +1432,7 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
             result = wait_for_solution(api_key, task_id, max_wait=max_wait,
                                        sleep=sleep)
         except Exception as exc:                       # noqa: BLE001
-            logger.warning("Shape captcha solve %d failed: %s", attempt,
+            logger.warning("Captcha solve %d failed: %s", attempt,
                            _redact(exc))
             # A worker's "unsolvable" is about this answer, not the page:
             # the dialog is still open, so ask again while the budget allows
@@ -1442,14 +1442,14 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
                 continue
             return SHAPE_FAILED
         points = (result.get("solution") or {}).get("coordinates") or []
-        logger.info("Shape captcha solve %d: %d point(s) in %.0fs, cost %s.",
+        logger.info("Captcha solve %d: %d point(s) in %.0fs, cost %s.",
                     attempt, len(points), time.time() - started,
                     result.get("cost"))
         # The box is re-read: the answer took seconds, and a dialog that
         # moved would turn a right answer into a wrong click.
         current = evaluate(SHAPE_CAPTCHA_STATE_JS)
         if not current or current.get("src") != state.get("src"):
-            logger.warning("The shape captcha changed while it was being "
+            logger.warning("The captcha changed while it was being "
                            "solved; the answer is for an image that is gone.")
             if not current:
                 return SHAPE_FAILED
@@ -1460,7 +1460,7 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
                                current["box"])
         if len(targets) < SHAPE_CAPTCHA_CLICKS or not current.get("confirm"):
             report_incorrect(api_key, task_id)
-            logger.warning("Shape captcha solve %d: %d usable point(s) and "
+            logger.warning("Captcha solve %d: %d usable point(s) and "
                            "Confirm %s; reported as incorrect.", attempt,
                            len(targets),
                            "found" if current.get("confirm") else "not found")
@@ -1473,17 +1473,17 @@ def solve_shape_captcha(evaluate: Callable[..., Any],
                       lambda v: not v or v.get("src") != current.get("src"),
                       settle_timeout, sleep)
         if not after:
-            logger.info("Shape captcha accepted on solve %d.", attempt)
+            logger.info("Captcha accepted on solve %d.", attempt)
             return SHAPE_SOLVED
         if after.get("src") != current.get("src"):
             report_incorrect(api_key, task_id)
-            logger.warning("Shape captcha solve %d was refused by the page "
+            logger.warning("Captcha solve %d was refused by the page "
                            "(a new image loaded); reported as incorrect.",
                            attempt)
             sleep(1.5)
             state = evaluate(SHAPE_CAPTCHA_STATE_JS) or after
             continue
-        logger.warning("Shape captcha solve %d: the dialog neither closed nor "
+        logger.warning("Captcha solve %d: the dialog neither closed nor "
                        "changed within %.0fs.", attempt, settle_timeout)
         return SHAPE_FAILED
 

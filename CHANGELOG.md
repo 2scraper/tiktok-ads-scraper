@@ -28,6 +28,7 @@ a default changes in one, the note leads with it.
 
 ### Changed
 
+- **Log messages and `--help` describe the search's captcha as "a captcha in front of the search".** Log lines that mention it read differently; exit codes, `.meta.json` values and what is solved are unchanged.
 - **A search answered with the captcha is reported as a captcha, instead of an empty success.**
   > Behaviour change: without a key, with `--solve-captcha never`, or once `--max-solves` is spent, the run still exits **3** (blocked; **6** if ads were already saved), and now logs that the captcha is in the way and why it was not solved. Before, the same response read as an empty refusal with nothing to solve.
 - **The token is minted from the library opened with the whole search in its address** (`/ads?region=…&start_time=…&end_time=…&sort_type=last_shown_date,desc`), and read from the page's own search request. On 2026-12-02 a clicked Search on the bare `/ads?region=DE` page sent no search request at all.

@@ -114,7 +114,7 @@ jobs:
                         "counts as blocked")
               if os.path.exists("canary_run.log"):
                   for line in open("canary_run.log", errors="replace"):
-                      if "shape captcha" in line.lower():
+                      if "captcha" in line.lower():
                           print("  - " + line.strip())
               sys.exit(1)
 
@@ -398,7 +398,7 @@ jobs:
                   print("  - every search response is EMPTY (HTTP 200, 0 "
                         "bytes), through the Scraping Browser too")
               for line in open("canary_cdp_run.log", errors="replace"):
-                  if "shape captcha" in line.lower():
+                  if "captcha" in line.lower():
                       print("  - " + line.strip())
               sys.exit(1)
           meta = json.load(open("canary_cdp.meta.json"))
