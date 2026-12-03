@@ -8,9 +8,8 @@
 # ----------------------------------------
 # Until 2026-11-23 TikTok's EU Ad Library answered a bare datacentre
 # address with no key, no proxy and no account, and this job ran with no
-# credential at all. Since then every search is answered with TikTok's 3D
-# shape captcha ("Select 2 objects that are the same shape"): HTTP 200, an
-# empty body and a `bdturing-verify` header — measured 2026-12-02 from a
+# credential at all. Since then a captcha stands in front of every
+# search: HTTP 200, an empty body and a `bdturing-verify` header — measured 2026-12-02 from a
 # GitHub runner and a Hetzner server, headless or headful, and through a
 # Scraping Browser profile. The scraper solves it with 2Captcha's
 # CoordinatesTask, so this job passes the key and caps every run at three
@@ -33,7 +32,7 @@ permissions:
 
 jobs:
   ads:
-    name: a real multi-region ad scrape, solving the shape captcha (TWOCAPTCHA_KEY)
+    name: a real multi-region ad scrape, solving the search's captcha (TWOCAPTCHA_KEY)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -42,7 +41,7 @@ jobs:
       - name: Fail — no TWOCAPTCHA_KEY secret configured
         if: env.HAVE_KEY != 'true'
         run: |
-          echo "::error::Missing secret TWOCAPTCHA_KEY — every Ad Library search is answered with a 3D shape captcha (since 2026-11-23), so this job cannot obtain ads without solving it and has tested nothing."
+          echo "::error::Missing secret TWOCAPTCHA_KEY — every Ad Library search has a captcha in front of it (since 2026-11-23), so this job cannot obtain ads without solving it and has tested nothing."
           echo "Set it with:  gh secret set TWOCAPTCHA_KEY --repo 2scraper/tiktok-ads-scraper"
           exit 1
 
@@ -123,7 +122,7 @@ jobs:
           rows = json.load(open("canary_ads.json"))
           fail = []
 
-          # Exit 3 here means the shape captcha was not solved within
+          # Exit 3 here means the captcha was not solved within
           # --max-solves 3; exit 5 means the content was not obtained.
           if rc != 0:
               fail.append(f"exit {rc}")
@@ -328,7 +327,7 @@ jobs:
 
   # The same scrape through a 2Captcha Scraping Browser profile, beside the
   # ads job above rather than instead of it: the exit is a different
-  # network, and it met the same 3D shape captcha on 2026-12-02, so this job
+  # network, and it met the same captcha on 2026-12-02, so this job
   # passes TWOCAPTCHA_KEY too. The secret is the variable the code reads
   # (TIKTOK_CDP_ENDPOINT, an EU country such as country-de); without it the
   # job fails and names it, since a skipped check is not a tested success.
@@ -350,7 +349,7 @@ jobs:
       - name: Fail — no TWOCAPTCHA_KEY secret configured
         if: env.HAVE_KEY != 'true'
         run: |
-          echo "::error::Missing secret TWOCAPTCHA_KEY — the Ad Library answers its search with a 3D shape captcha through the Scraping Browser too (2026-12-02)."
+          echo "::error::Missing secret TWOCAPTCHA_KEY — the Ad Library puts a captcha in front of its search through the Scraping Browser too (2026-12-02)."
           exit 1
 
       - uses: actions/checkout@v4
